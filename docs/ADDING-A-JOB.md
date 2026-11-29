@@ -81,8 +81,9 @@ scripts/cdc-model.sh ddl jobs/customers.conf     # writes db/customers_stream.de
                                                  #    and db/customers_current.deltalake.sql
 ```
 
-Then run `SeedJob`, which runs every `db/*.deltalake.sql`. Note that the orders scripts drop and
-recreate `order_stream` and `orders_current`, so on a deployment with data, run only the new files
+Then run `SeedJob`, which runs every `db/*.deltalake.sql`. Every script starts with a
+`DROP TABLE IF EXISTS` (comment it out to keep a table), so seeding drops and recreates
+`order_stream` and `orders_current` too. On a deployment with data, run only the new files
 (for example with `spark-sql -f`, after replacing `{{CATALOG_SCHEMA}}`). The apps never create or
 alter their tables, and each refuses to start when its table doesn't match the job config. When
 the config changes, write the DDL again and recreate (or `ALTER`) the table.

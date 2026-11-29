@@ -28,8 +28,11 @@ class CdcModelToolTest {
     assertThat(code).isEqualTo(0)
     assertThat(out).contains("orders_stream.deltalake.sql")
     assertThat(out).contains("orders_current.deltalake.sql")
+    // The DROP line may be commented out in the checked-in file, to keep the table when seeding
+    def uncommentDrop(s: String) = s.replaceAll("(?m)^--\\s*(DROP TABLE )", "$1")
     Seq("orders_stream", "orders_current").foreach { f =>
-      assertThat(read(dir.resolve(s"$f.deltalake.sql"))).isEqualTo(read(Paths.get(s"db/$f.deltalake.sql")))
+      assertThat(read(dir.resolve(s"$f.deltalake.sql")))
+        .isEqualTo(uncommentDrop(read(Paths.get(s"db/$f.deltalake.sql"))))
     }
   }
 

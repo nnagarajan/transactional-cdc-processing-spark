@@ -43,3 +43,14 @@ The applications SHALL read and write each job's tables by the schema-qualified 
 #### Scenario: Unqualified name
 - **WHEN** a table is referenced without its schema
 - **THEN** it resolves to the default catalog's `default` schema, which does not hold the pipeline's tables
+
+### Requirement: Reseeding recreates empty tables
+The seed job SHALL drop and recreate each table whose script has an active `DROP TABLE` statement. Because dropping a managed table deletes its data, those tables SHALL be empty after a reseed. When a script's `DROP TABLE` statement is commented out, the seed job SHALL leave an existing table and its rows unchanged, and SHALL create the table if it does not exist.
+
+#### Scenario: Seed job rerun after data was written
+- **WHEN** the seed job runs again after the pipeline has written records, and every script's `DROP TABLE` statement is active
+- **THEN** every table the scripts define exists and contains no records
+
+#### Scenario: Drop commented out
+- **WHEN** the seed job runs again after the pipeline has written records, and the `DROP TABLE` statement in the `order_stream` script is commented out
+- **THEN** `order_stream` keeps its schema and records, and the seed job completes

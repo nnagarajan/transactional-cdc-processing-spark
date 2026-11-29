@@ -2,7 +2,8 @@
 -- job config and write it again.
 -- Stage 1 table of job orders: one row per transaction and root key, one array per entity, with before images.
 
-DROP TABLE IF EXISTS {{CATALOG_SCHEMA}}.order_stream;
+-- Comment out the DROP to keep an existing table and its rows
+-- DROP TABLE IF EXISTS {{CATALOG_SCHEMA}}.order_stream;
 
 CREATE TABLE IF NOT EXISTS {{CATALOG_SCHEMA}}.order_stream (
     xid STRING,

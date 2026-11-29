@@ -53,7 +53,8 @@ object SeedJob extends App with Logging {
       val statements = content
         .split(";")
         .map(_.trim)
-        .filter(s => s.nonEmpty && !s.matches("^--.*"))
+        // Skip pieces holding only comments, such as a commented-out DROP TABLE
+        .filter(s => s.linesIterator.exists(l => l.trim.nonEmpty && !l.trim.startsWith("--")))
 
       statements.foreach { sql =>
         logger.info(s"Running SQL: ${sql.take(100)}...")

@@ -2,7 +2,8 @@
 -- job config and write it again.
 -- Stage 2 table of job orders: the current state per root key.
 
-DROP TABLE IF EXISTS {{CATALOG_SCHEMA}}.orders_current;
+-- Comment out the DROP to keep an existing table and its rows
+-- DROP TABLE IF EXISTS {{CATALOG_SCHEMA}}.orders_current;
 
 CREATE TABLE IF NOT EXISTS {{CATALOG_SCHEMA}}.orders_current (
     xid STRING,

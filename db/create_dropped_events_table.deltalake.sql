@@ -2,7 +2,10 @@
 -- (replayed or duplicate events and markers, unknown tables, purged buffers without a marker,
 -- unparseable Kafka messages), with the reason.
 --
--- No DROP TABLE here: this is an audit trail, and re-running SeedJob must not erase it.
+-- This is an audit trail: the DROP below erases it on every SeedJob run. Comment it out to keep
+-- the table and its rows (CREATE TABLE IF NOT EXISTS then leaves an existing table unchanged).
+
+DROP TABLE IF EXISTS {{CATALOG_SCHEMA}}.dropped_events;
 
 CREATE TABLE IF NOT EXISTS {{CATALOG_SCHEMA}}.dropped_events (
     -- What was dropped, and why

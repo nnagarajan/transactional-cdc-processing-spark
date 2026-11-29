@@ -36,6 +36,7 @@ object Ddl {
        |-- job config and write it again.
        |-- ${description.replace(";", ",")}
        |
+       |-- Comment out the DROP to keep an existing table and its rows
        |DROP TABLE IF EXISTS $name;
        |
        |CREATE TABLE IF NOT EXISTS $name (
