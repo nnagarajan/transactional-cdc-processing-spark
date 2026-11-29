@@ -91,14 +91,15 @@ class KafkaSourceOptionsTest {
   }
 
   @Test
-  def ordersJobSourcesAreItsEntitiesPlusTheMetadataTopic(): Unit = {
+  def ordersJobSourcesAreItsEntitiesPlusTheMetadataAndControlTopics(): Unit = {
     val config = TestModels.ordersConfig
     val sources = KafkaSourceOptions.forJob(config, ModelResolver.load(config))
     assertThat(sources.map(s => s"${s._1}=${s._2}").toArray).containsExactly(
       "orders=dev.appuser.orders.json",
       "orderDetails=dev.appuser.order_details.json",
       "lineItems=dev.appuser.order_line_items.json",
-      "transaction-metadata=dev.transaction_metadata_json")
+      "transaction-metadata=dev.transaction_metadata_json",
+      "control-commands=dev.cdc_control.orders")
   }
 
   @Test
@@ -115,4 +116,15 @@ class KafkaSourceOptionsTest {
       TestModels.SingleTable + "job.kafka.starting-offsets.order-line-items = latest\n")))
       .isInstanceOf(classOf[InvalidJobConfigException])
       .hasMessageContaining("job.kafka.starting-offsets.order-line-items")
+
+  @Test
+  def controlTopicStartsAtEarliestWhateverTheDefaultAndKeepsTheLimit(): Unit = {
+    val config = TestModels.config(TestModels.SingleTable +
+      "kafka.starting-offsets = latest\njob.kafka.max-offsets-per-trigger = 7\n")
+    val sources = KafkaSourceOptions.forJob(config, ModelResolver.load(config)).map(s => s._1 -> s._3).toMap
+    assertThat(sources("customers").startingOffsets).isEqualTo("latest")
+    assertThat(sources("transaction-metadata").startingOffsets).isEqualTo("latest")
+    assertThat(sources("control-commands").startingOffsets).isEqualTo("earliest")
+    assertThat(sources("control-commands").maxOffsetsPerTrigger).isEqualTo(Some(7L))
+  }
 }

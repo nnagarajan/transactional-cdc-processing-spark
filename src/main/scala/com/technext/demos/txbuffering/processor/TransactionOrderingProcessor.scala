@@ -29,12 +29,13 @@ import com.technext.demos.txbuffering.model.generic.{DataChangeEvent, DroppedEve
  * blocked head is re-checked and alerted on even when no new input arrives.
  */
 class TransactionOrderingProcessor(trackedTables: Seq[String], blockedAlertThresholdMs: Long, checkIntervalMs: Long,
-    summarizeReplays: Boolean = false) extends StatefulProcessor[String, Row, SequencerOutput] {
+    summarizeReplays: Boolean = false, jobName: String = "") extends StatefulProcessor[String, Row, SequencerOutput] {
 
   @transient private var txs: MapState[String, TransactionSummary] = _
   @transient private var events: MapState[String, DataChangeEvent] = _
   @transient private var positions: MapState[String, Long] = _
   @transient private var queue: MapState[Long, String] = _
+  @transient private var skipped: MapState[String, Long] = _
   @transient private var cursor: ValueState[Cursor] = _
 
   override def init(outputMode: OutputMode, timeMode: TimeMode): Unit = {
@@ -43,6 +44,7 @@ class TransactionOrderingProcessor(trackedTables: Seq[String], blockedAlertThres
     events = handle.getMapState("events", Encoders.STRING, Encoders.bean(classOf[DataChangeEvent]), TTLConfig.NONE)
     positions = handle.getMapState("positions", Encoders.STRING, Encoders.scalaLong, TTLConfig.NONE)
     queue = handle.getMapState("queue", Encoders.scalaLong, Encoders.STRING, TTLConfig.NONE)
+    skipped = handle.getMapState("skipped", Encoders.STRING, Encoders.scalaLong, TTLConfig.NONE)
     cursor = handle.getValueState("cursor", Encoders.bean(classOf[Cursor]), TTLConfig.NONE)
   }
 
@@ -56,7 +58,7 @@ class TransactionOrderingProcessor(trackedTables: Seq[String], blockedAlertThres
       run: TransactionSequencer => SequencerResult): Iterator[SequencerOutput] = {
     val now = timerValues.getCurrentProcessingTimeInMs()
     val store = new StateHandleStore
-    val result = run(new TransactionSequencer(store, trackedTables, blockedAlertThresholdMs, () => now, summarizeReplays))
+    val result = run(new TransactionSequencer(store, trackedTables, blockedAlertThresholdMs, () => now, summarizeReplays, jobName))
 
     result.emitted.foreach(s =>
       TransactionOrderingProcessor.log.info(s"Emitting transaction ${s.xid}:${s.csn}. Progress: ${s.progress}"))
@@ -64,7 +66,7 @@ class TransactionOrderingProcessor(trackedTables: Seq[String], blockedAlertThres
     rescheduleTimer(store.getCursor, store, now, expiredTimerMs)
     val processedTs = Instant.now().toString
     result.emitted.iterator.map(s => SequencerOutput.ofTransaction(EmittedTransaction(s, processedTs))) ++
-      result.dropped.iterator.map(SequencerOutput.ofDropped)
+      result.dropped.iterator.map(SequencerOutput.ofDropped) ++ Iterator.single(SequencerOutput.ofStatus(result.head))
   }
 
   /** Keeps exactly one timer registered while the queue is non-empty, none otherwise. */
@@ -104,6 +106,9 @@ class TransactionOrderingProcessor(trackedTables: Seq[String], blockedAlertThres
     override def queuePut(seq: Long, txKey: String): Unit = queue.updateValue(seq, txKey)
     override def queueRemove(seq: Long): Unit = queue.removeKey(seq)
 
+    override def isSkipped(txKey: String): Boolean = skipped.containsKey(txKey)
+    override def putSkipped(txKey: String, skippedAtMs: Long): Unit = skipped.updateValue(txKey, skippedAtMs)
+
     override def getCursor: Cursor = if (cursor.exists()) cursor.get() else new Cursor()
     override def putCursor(c: Cursor): Unit = cursor.update(c)
   }
@@ -121,10 +126,11 @@ object TransactionOrderingProcessor {
   /**
    * Applies commit-order transaction assembly to the unioned CDC stream.
    * Also sets the RocksDB state store provider, which transformWithState requires,
-   * so it holds on the spark-submit path as well as the dev path.
+   * so it holds on the spark-submit path as well as the dev path. Only control requests that name
+   * `jobName` are acted on.
    */
   def orderTransactions(allEvents: Dataset[Row], trackedTables: Seq[String], blockedAlertThresholdMs: Long,
-      checkIntervalMs: Long, summarizeReplays: Boolean = false): Dataset[SequencerOutput] = {
+      checkIntervalMs: Long, summarizeReplays: Boolean = false, jobName: String = ""): Dataset[SequencerOutput] = {
     allEvents.sparkSession.conf.set("spark.sql.streaming.stateStore.providerClass", RocksDbProvider)
 
     implicit val keyEncoder: Encoder[String] = Encoders.STRING
@@ -141,7 +147,7 @@ object TransactionOrderingProcessor {
     }
     grouped
       .transformWithState(
-        new TransactionOrderingProcessor(trackedTables, blockedAlertThresholdMs, checkIntervalMs, summarizeReplays),
+        new TransactionOrderingProcessor(trackedTables, blockedAlertThresholdMs, checkIntervalMs, summarizeReplays, jobName),
         TimeMode.ProcessingTime(),
         OutputMode.Append())
   }
@@ -149,6 +155,11 @@ object TransactionOrderingProcessor {
   /** The emitted transactions of a sequencer output (streaming or batch): xid, csn, processedTs, events. */
   def transactionsOf(output: Dataset[SequencerOutput]): DataFrame =
     output.filter(col("kind") === SequencerOutput.TransactionKind).select("transaction.*")
+
+  /** The queue head's status after each step of a sequencer output (streaming or batch). */
+  def statusOf(output: Dataset[SequencerOutput]): Dataset[HeadStatus] =
+    output.filter(col("kind") === SequencerOutput.StatusKind).select("status.*")
+      .as(Encoders.bean(classOf[HeadStatus]))
 
   /** The drop records of a sequencer output (streaming or batch). */
   def droppedOf(output: Dataset[SequencerOutput]): Dataset[DroppedEvent] =

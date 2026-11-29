@@ -26,6 +26,8 @@ topics, keys, columns and output tables, then writes the config, checks it and w
 job {
   name = customers
 
+  kafka.control-topic = "dev.cdc_control.customers"    # required: operator requests to stage 1
+
   model.entities = [
     {
       name = customers               # output name: the stream array, and stage 2 references
@@ -60,6 +62,12 @@ value as a string, so:
 
 A value that doesn't convert becomes null and is counted in the batch's log. Source columns that
 the config doesn't declare are left out, with one warning per run naming them.
+
+`job.kafka.control-topic` names the topic that carries operator requests to stage 1, such as
+skipping a blocked transaction. It's required and has no shared default, and it can't also be an
+entity topic or the metadata topic. Use one topic per job, so that write access can be limited per
+job: anyone who can write to it can request a skip. The topic needs exactly one partition. To use
+a different topic in another environment, override it with `-Djob.kafka.control-topic=...`.
 
 Shared settings come from `cdc-defaults.conf` in the jar, and any of them can be set in the job
 config or with `-D`: Kafka servers, metadata topic, checkpoint root, dropped events, and ordering.
@@ -224,6 +232,8 @@ wrote, derived columns included.
 | `...cardinality` | children | `one` or `many` |
 | `...version` | no | Version column; without it, the change with the highest CSN wins (stored as `changeCsn`) |
 | `...before` | no | `false` drops the entity's before image (default `true`) |
+| `job.kafka.control-topic` | yes | Topic of operator requests to stage 1 (one partition, restricted write access) |
+| `job.ordering.abend-after` | no | Stop stage 1 when a blocked transaction makes no progress for this long, or `off` (default 30 minutes). Can't be shorter than `job.ordering.blocked-alert-threshold` |
 | `job.output.stream.table` | yes | Stage 1 table |
 | `job.output.current.table` | yes | Stage 2 table |
 | `job.output.current.root-before` | no | Name of the root's before-image column (default `<root>Before`) |

@@ -44,7 +44,13 @@ class DroppedEvent extends Serializable {
   @BeanProperty var markerTxTs: String = _
   @BeanProperty var dataCollections: ju.List[DataCollectionCount] = _
 
-  /** Events buffered per tracked table when an unmarked buffer was removed (PURGED_BUFFER). */
+  /** Why the operator skipped the transaction, if a reason was given (its SKIPPED_BY_OPERATOR marker row). */
+  @BeanProperty var operatorReason: String = _
+
+  /**
+   * Events buffered per tracked table when an unmarked buffer was removed (PURGED_BUFFER) or an
+   * operator skipped the transaction (its SKIPPED_BY_OPERATOR marker row).
+   */
   @BeanProperty var bufferedCounts: ju.List[DataCollectionCount] = _
   /** Legacy orders-only counts; kept in the table for old rows, no longer written. */
   @BeanProperty var bufferedOrders: jl.Integer = _
@@ -75,6 +81,8 @@ object DroppedEvent {
     val NoMarkerBelowCursor = "NO_MARKER_BELOW_CURSOR"
     val MissingIds = "MISSING_IDS"
     val Unparseable = "UNPARSEABLE"
+    val SkippedByOperator = "SKIPPED_BY_OPERATOR"
+    val LateForSkipped = "LATE_FOR_SKIPPED_TRANSACTION"
 
     def isReplay(reason: String): Boolean = reason == ReplayBelowCursor || reason == ReplayAlreadyEmitted
   }
@@ -112,14 +120,24 @@ object DroppedEvent {
     d
   }
 
-  /** A buffered transaction without a marker, removed by the purge. */
+  /** The marker of a transaction an operator skipped, with its received counts per tracked table. */
+  def ofSkippedMarker(m: TransactionMetadata, counts: Seq[(String, Int)], operatorReason: Option[String],
+      lastEmittedCsn: String, source: KafkaSource): DroppedEvent = {
+    val d = ofMarker(m, Reason.SkippedByOperator, lastEmittedCsn, source)
+    d.bufferedCounts = countList(counts)
+    d.operatorReason = operatorReason.orNull
+    d
+  }
+
   /** One row for a removed unmarked buffer, with its event count per tracked table (in tracked order). */
   def ofPurgedBuffer(xid: String, csn: String, counts: Seq[(String, Int)], lastEmittedCsn: String): DroppedEvent = {
     val d = base(ItemKind.PurgedBuffer, Reason.NoMarkerBelowCursor, lastEmittedCsn, xid, csn)
-    d.bufferedCounts = new ju.ArrayList[DataCollectionCount](
-      counts.map { case (table, n) => new DataCollectionCount(table, n) }.asJava)
+    d.bufferedCounts = countList(counts)
     d
   }
+
+  private def countList(counts: Seq[(String, Int)]): ju.List[DataCollectionCount] =
+    new ju.ArrayList[DataCollectionCount](counts.map { case (table, n) => new DataCollectionCount(table, n) }.asJava)
 
   /** A Kafka message that could not be used. */
   def ofRawMessage(reason: String, rawValue: String, xid: String, csn: String, lastEmittedCsn: String,

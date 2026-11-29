@@ -244,6 +244,50 @@ class ModelResolverTest {
   def metadataStartingOffsetsKeyIsAccepted(): Unit =
     assertThat(resolve(SingleTable + "job.kafka.starting-offsets.transaction-metadata = earliest\n").isRight).isTrue
 
+  // ---- control topic ----
+
+  private val ControlLine = "job.kafka.control-topic = \"dev.cdc_control.customers\""
+
+  @Test
+  def controlTopicIsResolved(): Unit =
+    assertThat(resolve(SingleTable).toOption.get.controlTopic).isEqualTo("dev.cdc_control.customers")
+
+  @Test
+  def missingOrBlankControlTopic(): Unit = {
+    val expected = "job.kafka.control-topic is missing or blank"
+    assertRejected(single(_.replace(ControlLine, "")), expected)
+    assertRejected(single(_.replace(ControlLine, "job.kafka.control-topic = \"  \"")), expected)
+  }
+
+  @Test
+  def sharedDefaultsHaveNoControlTopic(): Unit =
+    assertThat(config("").hasPath("job.kafka.control-topic")).isFalse
+
+  @Test
+  def controlTopicThatIsAnEntityTopic(): Unit =
+    assertRejected(single(_.replace(ControlLine, "job.kafka.control-topic = \"dev.appuser.customers.json\"")),
+      "job.kafka.control-topic: dev.appuser.customers.json is also the topic of customers")
+
+  @Test
+  def controlTopicThatIsTheMetadataTopic(): Unit =
+    assertRejected(single(_.replace(ControlLine, "job.kafka.control-topic = \"dev.transaction_metadata_json\"")),
+      "job.kafka.control-topic: dev.transaction_metadata_json is also the transaction metadata topic")
+
+  @Test
+  def entityNamedLikeTheControlSource(): Unit =
+    assertRejected(single(_.replace("name = customers, role", "name = control-commands, role")),
+      "no entity may be named control-commands")
+
+  @Test
+  def controlStartingOffsetsKeyIsRejected(): Unit =
+    assertRejected(SingleTable + "job.kafka.starting-offsets.control-commands = latest\n",
+      "job.kafka.starting-offsets.control-commands")
+
+  @Test
+  def controlTopicProblemsAreReportedWithTheOthers(): Unit =
+    assertRejected(single(_.replace(ControlLine, "").replace("key = CUSTOMER_ID", "")),
+      "job.kafka.control-topic is missing or blank", "customers: the root has no key")
+
   @Test
   def missingTables(): Unit =
     assertRejected(single(_.replace("job.output.stream.table = \"argus1.customers_stream\"", "")),

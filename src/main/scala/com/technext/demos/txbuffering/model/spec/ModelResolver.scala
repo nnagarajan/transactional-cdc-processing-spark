@@ -28,6 +28,12 @@ object ModelResolver {
   /** Key of the metadata topic's starting offsets, next to the entity names. */
   val MetadataSourceKey = "transaction-metadata"
 
+  /**
+   * Key of the control topic's Kafka source. It always starts at `earliest`, so it is not a valid
+   * starting-offsets key, and no entity may have this name.
+   */
+  val ControlSourceKey = "control-commands"
+
   /** Top-level columns every stream and current row has. */
   val ContextColumns: Seq[String] = Seq("xid", "csn", "dwhProcessedTs")
 
@@ -136,6 +142,17 @@ object ModelResolver {
       case None =>
     }
 
+    // Control topic: required in every job, with no shared default
+    c.controlTopic match {
+      case None => errors += "job.kafka.control-topic is missing or blank"
+      case Some(t) =>
+        c.entities.zip(labels).filter(_._1.topic.contains(t)).foreach { case (_, l) =>
+          errors += s"job.kafka.control-topic: $t is also the topic of $l" }
+        if (c.metadataTopic.contains(t)) errors += s"job.kafka.control-topic: $t is also the transaction metadata topic"
+    }
+    if (c.entities.exists(_.name.contains(ControlSourceKey)))
+      errors += s"no entity may be named $ControlSourceKey: it is the control topic's source"
+
     // Starting offsets
     val sourceKeys = c.entities.flatMap(_.name).toSet + MetadataSourceKey
     c.startingOffsetKeys.filterNot(sourceKeys.contains).foreach(k =>
@@ -187,7 +204,8 @@ object ModelResolver {
       currentCheckpoint = c.output.currentCheckpoint.getOrElse(defaultCheckpoint(c.output.checkpointRoot.get, job, "current")),
       rootBefore = c.output.rootBefore.getOrElse(rootConfig.name.get + "Before"),
       transform = c.output.transform,
-      timestampFormat = c.timestampFormat)
+      timestampFormat = c.timestampFormat,
+      controlTopic = c.controlTopic.get)
   }
 
   private def transformError(cls: String, classLoader: ClassLoader): Option[String] =

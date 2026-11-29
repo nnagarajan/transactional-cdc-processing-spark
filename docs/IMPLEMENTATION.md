@@ -47,7 +47,7 @@ and Jackson.
 3. **TransactionOrderingProcessor**: Spark `StatefulProcessor` adapter
    - `orderTransactions()` sets the RocksDB state store provider, groups every row under the key
      `all`, and calls `transformWithState` in processing-time mode
-   - Owns the three state variables and one processing-time timer, registered while the queue is non-empty
+   - Owns the six state variables and one processing-time timer, registered while the queue is non-empty
    - Uses the classic (non-Connect) `KeyValueGroupedDataset`, where the Scala `transformWithState` API is public
 
 4. **TransactionSequencer**: The sequencing logic, independent of Spark
@@ -135,6 +135,8 @@ The sequencer runs as a single task, so extra executors don't speed up transacti
 | `job.output.delta-table-name` | `argus1.order_stream` | Output table, resolved against the default catalog `mymanaged` |
 | `job.output.checkpoint-location` | `/tmp/spark-checkpoints-ordered` | Kafka offsets and sequencer state |
 | `job.ordering.blocked-alert-threshold` | `10 minutes` | Log an error once the head transaction has been blocked this long |
+| `job.ordering.abend-after` | `30 minutes` | Stop stage 1 with a failure once the head transaction has made no progress for this long in the current run; `off` disables it. Can't be shorter than `blocked-alert-threshold` |
+| `job.kafka.control-topic` | none (required) | Kafka topic of operator requests, set in each job config |
 | `job.ordering.check-interval` | `1 minute` | Processing-time timer, so the blocked check runs with no input |
 | `job.ordering.trigger-interval` | `10 seconds` | Micro-batch trigger |
 | `kafka.starting-offsets` | `earliest` | Starting position for every Kafka source, on a new checkpoint only |
@@ -194,13 +196,22 @@ while queue head exists and buffers(head).isComplete:
 Example: the marker for T1 precedes the marker for T2, and T2's events all arrive first. T2 stays
 buffered. When T1's last event arrives, T1 and T2 are emitted in the same batch, T1 first.
 
-An incomplete head blocks every transaction behind it and is **never skipped**. The sequencer
+An incomplete head blocks every transaction behind it and is **never skipped automatically**. An
+operator can request that one transaction be skipped, through the job's control topic. After
+emitting everything it can, the sequencer accepts a request only if its transaction is still the
+incomplete head, nothing was emitted in that step, and the head has been blocked for at least the
+request's `minBlockedMs`. It rejects and logs any other request, and never keeps one for later. A
+skipped transaction's marker and events go to `dropped_events` as `SKIPPED_BY_OPERATOR`, and
+later input for it as `LATE_FOR_SKIPPED_TRANSACTION`. Emission then continues in order, and
+`lastEmittedCsn` doesn't change until the next transaction is emitted.
+
+The sequencer
 records when blocking started. Once the head has been blocked longer than
 `job.ordering.blocked-alert-threshold`, it logs:
 
 ```
 ERROR TransactionSequencer: Transaction <xid:csn> has blocked emission for <n>s; <k> transaction(s)
-queued behind it. Progress: Orders: a/b, Details: c/d, LineItems: e/f
+queued behind it. Progress: ORDERS: a/b, ORDER_DETAILS: c/d, ORDER_LINE_ITEMS: e/f
 ```
 
 ### 5. Joining and Output
@@ -283,7 +294,10 @@ All state lives under the key `all`:
 
 | Variable | Type | Content |
 |---|---|---|
-| `buffers` | `MapState[String, TransactionState]` | `xid:csn` → buffered events and expected counts |
+| `transactions` | `MapState[String, TransactionSummary]` | `xid:csn` → marker and its Kafka source, expected and received counts per tracked table, event count |
+| `events` | `MapState[String, DataChangeEvent]` | `xid:csn#i` → buffered event, with its Kafka source |
+| `positions` | `MapState[String, Long]` | `xid:csn\|TABLE\|pos` → `i`, for duplicate detection |
+| `skipped` | `MapState[String, Long]` | `xid:csn` → when an operator skipped it; never removed |
 | `queue` | `MapState[Long, String]` | Sequence number → `xid:csn`, for transactions whose marker has arrived |
 | `cursor` | `ValueState[Cursor]` | `nextSeqToEmit`, `nextSeqToAssign`, `lastEmittedCsn`, `emittedAtLastCsn`, `blockedSinceMs`, `timerMs` |
 
@@ -334,7 +348,7 @@ The marker contract is tested on both sides: the formatter's output in
 ## Limitations and Considerations
 
 1. **Head-of-line blocking:** a transaction that never completes (lost event or marker) halts all
-   output until someone intervenes. It's alerted on, never skipped.
+   output until someone intervenes. It's alerted on, and skipped only if an operator requests it.
 2. **No scale-out:** transaction assembly runs as a single task on one global key.
 3. **Orphan buffers:** data events whose marker never arrives stay buffered until a transaction
    with a higher CSN is emitted. Then they're removed, since any marker for them would be dropped
@@ -381,7 +395,7 @@ Key things to watch:
 ```scala
 spark.streams   // required once per session on Spark 4.1
 spark.read.format("statestore").option("stateVarName", "cursor")
-  .load("file:///tmp/spark-checkpoints-ordered").show(false)
+  .load("file:///tmp/spark-checkpoints/orders/stream").show(false)
 ```
 
 [STATE-STORE-DEBUG.md](STATE-STORE-DEBUG.md) has queries for the queue, the buffers and the
@@ -392,7 +406,8 @@ blocking transaction.
 1. Look for the `TransactionSequencer` blocked-emission ERROR, which names the transaction and
    the table that's short.
 2. Check that transaction's events on the data topics and its marker on the metadata topic.
-3. A lost event or marker has to be republished. The sequencer doesn't skip it.
+3. Republish the lost event and restart or, if it can't be recovered, skip the transaction. See
+   [BLOCKED-TRANSACTIONS.md](BLOCKED-TRANSACTIONS.md). A lost marker doesn't block output.
 
 ### Debugging
 

@@ -7,7 +7,7 @@ import org.apache.spark.sql.catalyst.encoders.encoderFor
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 
-import com.technext.demos.txbuffering.model.generic.{DataCollectionCount, TransactionMetadata}
+import com.technext.demos.txbuffering.model.generic.{DataCollectionCount, KafkaSource, TransactionMetadata}
 import com.technext.demos.txbuffering.processor.Fixtures._
 
 /** Mirrors the completeness cases of [[TransactionStateTest]] for the buffered summary. */
@@ -106,5 +106,16 @@ class TransactionSummaryTest {
     assertThat(counts(back).asJava).isEqualTo(Map("ORDERS" -> 1, "ORDER_LINE_ITEMS" -> 1).asJava)
     assertThat(back.eventCount).isEqualTo(2)
     assertThat(back.isComplete(OrdersTables)).isFalse
+  }
+
+  @Test
+  def beanEncoderRoundTripKeepsTheMarkersKafkaSource(): Unit = {
+    implicit val bean: Encoder[TransactionSummary] = Encoders.bean(classOf[TransactionSummary])
+    val enc = encoderFor[TransactionSummary]
+    Seq(KafkaSource("markers", 0, 12L, 2), KafkaSource.Unknown).foreach { source =>
+      val s = TransactionSummary("x1", "100")
+      s.acceptMarker(marker("x1", "100", orders = 1), OrdersTables, source)
+      assertThat(enc.resolveAndBind().createDeserializer()(enc.createSerializer()(s)).markerSource).isEqualTo(source)
+    }
   }
 }

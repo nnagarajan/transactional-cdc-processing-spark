@@ -11,7 +11,8 @@ import com.technext.demos.txbuffering.model.spec.{ModelResolver, Schemas, TestMo
 
 class AppConfigTest {
 
-  private val props = Seq("config.file", "job.output.stream.table", "job.kafka.bootstrap-servers")
+  private val props = Seq("config.file", "job.output.stream.table", "job.kafka.bootstrap-servers",
+    "job.kafka.control-topic")
 
   @AfterEach
   def clearProperties(): Unit = props.foreach(System.clearProperty)
@@ -42,6 +43,17 @@ class AppConfigTest {
     val c = AppConfig.loadJob()
     assertThat(ModelResolver.load(c).streamTable).isEqualTo("argus1.other_stream")
     assertThat(c.getString("job.kafka.bootstrap-servers")).isEqualTo("kafka:9092")
+  }
+
+  @Test
+  def controlTopicCanBeOverriddenOrSupplied(): Unit = {
+    assertThat(ModelResolver.load(AppConfig.loadJob()).controlTopic).isEqualTo("dev.cdc_control.orders")
+    System.setProperty("job.kafka.control-topic", "prod.cdc_control.orders")
+    assertThat(ModelResolver.load(AppConfig.loadJob()).controlTopic).isEqualTo("prod.cdc_control.orders")
+
+    val f = Files.createTempFile("no-control-topic", ".conf")
+    Files.writeString(f, TestModels.SingleTable.linesIterator.filterNot(_.contains("control-topic")).mkString("\n"))
+    assertThat(ModelResolver.load(AppConfig.loadJobFile(f.toString)).controlTopic).isEqualTo("prod.cdc_control.orders")
   }
 
   @Test

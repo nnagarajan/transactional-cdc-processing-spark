@@ -21,6 +21,7 @@ import com.technext.demos.txbuffering.model.generic.DataChangeEvent
  *  - events:    each buffered event once, keyed by transaction and its index in buffered order
  *  - positions: the `(table, pos)` pairs buffered per transaction, for duplicate detection
  *  - queue:     emission queue keyed by a sequence number assigned in marker order
+ *  - skipped:   transactions an operator skipped, keyed by `xid:csn`; never removed
  *  - cursor:    queue bounds plus the record of what has already been emitted
  *
  * Every operation reads or writes one small entry, so the cost of buffering an event doesn't
@@ -45,6 +46,10 @@ trait SequencerStore {
   def queueGet(seq: Long): Option[String]
   def queuePut(seq: Long, txKey: String): Unit
   def queueRemove(seq: Long): Unit
+
+  def isSkipped(txKey: String): Boolean
+  /** Records that an operator skipped a transaction, and when. */
+  def putSkipped(txKey: String, skippedAtMs: Long): Unit
 
   def getCursor: Cursor
   def putCursor(cursor: Cursor): Unit

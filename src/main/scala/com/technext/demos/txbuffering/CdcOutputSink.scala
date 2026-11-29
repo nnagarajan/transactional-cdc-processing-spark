@@ -13,11 +13,12 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.typesafe.config.Config
 import org.apache.logging.log4j.scala.Logging
 import org.apache.spark.sql.{DataFrame, Dataset, SparkSession}
-import org.apache.spark.sql.functions.{current_timestamp, lit, to_date}
+import org.apache.spark.sql.functions.{col, current_timestamp, lit, to_date}
 import org.apache.spark.sql.types.StructType
 
+import com.technext.demos.txbuffering.model.generic.DroppedEvent
 import com.technext.demos.txbuffering.model.spec.{JobModel, Schemas, StreamTransform}
-import com.technext.demos.txbuffering.processor.{SequencerOutput, TransactionOrderingProcessor}
+import com.technext.demos.txbuffering.processor.{HeadStatus, SequencerOutput, TransactionOrderingProcessor}
 
 /** Settings for the dropped-events table (`job.output.dropped-events`). */
 final case class DroppedEventsSettings(enabled: Boolean, tableName: String, summarizeReplays: Boolean)
@@ -42,10 +43,14 @@ object DroppedEventsSettings {
  * checkpoint, so it is stable across restarts and different for every checkpoint (batch ids
  * restart at 0 on a new checkpoint, which a fixed id would wrongly skip).
  *
+ * After both writes, the batch's [[HeadStatus]] (if any) is passed to `onStatus`. That must happen
+ * while the batch is cached, or reading it would run the stateful operator again.
+ *
  * The stream table must already exist with the model's schema ([[CdcOutputSink.requireTableSchema]]
  * runs before the query starts); the sink never creates or alters it.
  */
-final class CdcOutputSink(model: JobModel, dropped: DroppedEventsSettings, txnAppIdPrefix: () => String)
+final class CdcOutputSink(model: JobModel, dropped: DroppedEventsSettings, txnAppIdPrefix: () => String,
+    @transient onStatus: (Long, HeadStatus) => Unit = (_, _) => ())
     extends Serializable with Logging {
 
   private val shaper = new StreamShaper(model)
@@ -55,6 +60,7 @@ final class CdcOutputSink(model: JobModel, dropped: DroppedEventsSettings, txnAp
   def writeBatch(batch: Dataset[SequencerOutput], batchId: Long): Unit = {
     batch.persist()
     try {
+      requireRecordingForSkips(batch, batchId)
       val prefix = txnAppIdPrefix()
 
       val transactions = TransactionOrderingProcessor.transactionsOf(batch)
@@ -81,8 +87,26 @@ final class CdcOutputSink(model: JobModel, dropped: DroppedEventsSettings, txnAp
             .saveAsTable(dropped.tableName)
         }
       }
+
+      // A batch that ran both an input step and a timer step has two equal rows
+      TransactionOrderingProcessor.statusOf(batch).collect().lastOption.foreach(onStatus(batchId, _))
     } finally batch.unpersist()
   }
+
+  /**
+   * Fails the batch, before any write, if it skips a transaction while recording is disabled: its
+   * changes would be lost without a record. Rejecting the request in the sequencer instead would
+   * make that decision depend on a setting that can change before the batch is rerun.
+   */
+  private def requireRecordingForSkips(batch: Dataset[SequencerOutput], batchId: Long): Unit =
+    if (!dropped.enabled) {
+      val skips = TransactionOrderingProcessor.droppedOf(batch)
+        .filter(col("reason") === DroppedEvent.Reason.SkippedByOperator)
+      if (!skips.isEmpty)
+        throw new IllegalStateException(s"Batch $batchId skips a transaction, but dropped-event recording is " +
+          "disabled, so its changes would be lost. Set job.output.dropped-events.enabled = true and restart. " +
+          "Nothing was written.")
+    }
 
   /** The job's transform applied to shaped records; fails the batch, before any write, if it changes the schema. */
   private def applyTransform(records: DataFrame, batchId: Long): DataFrame = transform match {
@@ -99,8 +123,14 @@ final class CdcOutputSink(model: JobModel, dropped: DroppedEventsSettings, txnAp
 
 object CdcOutputSink {
 
-  /** The columns `dropped_events` must have for this version. */
-  val DroppedEventsRequiredColumns: Seq[String] = Seq("jobName", "bufferedCounts")
+  private val JobColumnsScript = "db/alter_dropped_events_add_job.sql"
+  private val OperatorReasonScript = "db/alter_dropped_events_add_operator_reason.sql"
+
+  /** The columns `dropped_events` must have for this version, each with the script that adds it. */
+  private val DroppedEventsColumnScripts: Seq[(String, String)] = Seq(
+    "jobName" -> JobColumnsScript, "bufferedCounts" -> JobColumnsScript, "operatorReason" -> OperatorReasonScript)
+
+  val DroppedEventsRequiredColumns: Seq[String] = DroppedEventsColumnScripts.map(_._1)
 
   private def tableSuffix(table: String): String = table.split('.').last
 
@@ -146,6 +176,6 @@ object CdcOutputSink {
     if (missing.nonEmpty)
       throw new IllegalStateException(
         s"Dropped-events table ${settings.tableName} lacks column(s) ${missing.mkString(", ")}. " +
-          "Add them with db/alter_dropped_events_add_job.sql.")
+          s"Add them with ${DroppedEventsColumnScripts.filter(c => missing.contains(c._1)).map(_._2).distinct.mkString(" and ")}.")
   }
 }

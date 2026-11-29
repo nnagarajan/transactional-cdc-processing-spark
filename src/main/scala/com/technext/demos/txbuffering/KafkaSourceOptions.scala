@@ -41,10 +41,15 @@ object KafkaSourceOptions {
 
   private val mapper = new ObjectMapper()
 
-  /** A job's Kafka sources: source key -> (topic, options), the entities first, then the metadata topic. */
+  /**
+   * A job's Kafka sources: source key -> (topic, options). The entities come first, then the
+   * metadata topic, then the control topic. The control topic always starts at `earliest`, so that
+   * a request published just before the query first starts is read.
+   */
   def forJob(config: Config, model: JobModel): Seq[(String, String, SourceOptions)] =
     (model.entities.map(e => e.name -> e.topic) :+ (ModelResolver.MetadataSourceKey -> metadataTopic(config)))
-      .map { case (key, topic) => (key, topic, forTopic(config, key, topic)) }
+      .map { case (key, topic) => (key, topic, forTopic(config, key, topic)) } :+
+      ((ModelResolver.ControlSourceKey, model.controlTopic, SourceOptions("earliest", maxOffsetsPerTrigger(config))))
 
   /** The shared transaction metadata topic, `job.kafka.metadata-topic`. */
   def metadataTopic(config: Config): String = config.getString("job.kafka.metadata-topic")

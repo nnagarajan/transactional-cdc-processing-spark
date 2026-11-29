@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS {{CATALOG_SCHEMA}}.dropped_events (
     droppedDate DATE COMMENT 'Partition column: date of droppedTs',
     batchId BIGINT COMMENT 'Micro-batch id that dropped it',
     itemKind STRING COMMENT 'DATA_EVENT | MARKER | PURGED_BUFFER | RAW_MESSAGE',
-    reason STRING COMMENT 'REPLAY_BELOW_CURSOR | REPLAY_ALREADY_EMITTED | DUPLICATE_MARKER | DUPLICATE_EVENT | UNKNOWN_TABLE | NO_MARKER_BELOW_CURSOR | MISSING_IDS | UNPARSEABLE',
+    reason STRING COMMENT 'REPLAY_BELOW_CURSOR | REPLAY_ALREADY_EMITTED | DUPLICATE_MARKER | DUPLICATE_EVENT | UNKNOWN_TABLE | NO_MARKER_BELOW_CURSOR | MISSING_IDS | UNPARSEABLE | SKIPPED_BY_OPERATOR | LATE_FOR_SKIPPED_TRANSACTION',
     droppedCount INT COMMENT '1 for a full row, or the number of items folded into a summary row',
     lastEmittedCsn STRING COMMENT 'Last emitted CSN (the cursor) at the time of the drop',
 
@@ -50,7 +50,10 @@ CREATE TABLE IF NOT EXISTS {{CATALOG_SCHEMA}}.dropped_events (
 
     -- Added with configurable job models (db/alter_dropped_events_add_job.sql)
     jobName STRING COMMENT 'Job that dropped the item (jobs/<job>.conf job.name)',
-    bufferedCounts ARRAY<STRUCT<dataCollection: STRING, eventCount: INT>> COMMENT 'PURGED_BUFFER: events buffered per tracked table when the buffer was removed'
+    bufferedCounts ARRAY<STRUCT<dataCollection: STRING, eventCount: INT>> COMMENT 'Events buffered per tracked table when a PURGED_BUFFER was removed, or when the transaction of a SKIPPED_BY_OPERATOR marker was skipped',
+
+    -- Added with blocked-transaction recovery (db/alter_dropped_events_add_operator_reason.sql)
+    operatorReason STRING COMMENT 'Why the operator skipped the transaction (SKIPPED_BY_OPERATOR marker row)'
 )
 USING DELTA
 PARTITIONED BY (droppedDate)

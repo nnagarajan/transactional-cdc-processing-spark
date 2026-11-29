@@ -8,24 +8,21 @@ while the app runs, and you see the last committed micro-batch.
 
 ## What the Sequencer Stores
 
-`TransactionOrderingProcessor` keeps five state variables, all under a single grouping key `all`
+`TransactionOrderingProcessor` keeps six state variables, all under a single grouping key `all`
 ([TransactionOrderingProcessor.scala](../src/main/scala/com/technext/demos/txbuffering/processor/TransactionOrderingProcessor.scala)):
 
 | `stateVarName` | Type | Key → value | Holds |
 |---|---|---|---|
 | `cursor` | `ValueState[Cursor]` | `all` → `Cursor` | Emission position, last emitted CSN, blocked-since time, timer |
 | `queue` | `MapState[Long, String]` | sequence number → `xid:csn` | Transactions whose marker arrived, in marker (commit) order, not yet emitted |
-| `txs` | `MapState[String, TransactionSummary]` | `xid:csn` → `TransactionSummary` | Per buffered transaction: the marker, expected and received counts per table, and `eventCount` |
-| `events` | `MapState[String, DataChangeEvent]` | `xid:csn#i` → event | Each buffered event once; `i` runs from 0 to `eventCount - 1` in buffered order |
+| `transactions` | `MapState[String, TransactionSummary]` | `xid:csn` → `TransactionSummary` | Per buffered transaction: the marker and its Kafka source (`markerTopic`, `markerPartition`, `markerOffset`, `markerIndex`), `expected` and `received` counts per tracked table, and `eventCount` |
+| `events` | `MapState[String, DataChangeEvent]` | `xid:csn#i` → event | Each buffered event once, with its Kafka source (`kafkaTopic`, `kafkaPartition`, `kafkaOffset`); `i` runs from 0 to `eventCount - 1` in buffered order |
 | `positions` | `MapState[String, Long]` | `xid:csn\|TABLE\|pos` → `i` | The `pos` values buffered per table, for duplicate detection |
+| `skipped` | `MapState[String, Long]` | `xid:csn` → epoch ms | Transactions an operator skipped, and when. Never removed, so their late input is recognized |
 
-A transaction's `txs`, `events` and `positions` entries, and its `queue` entry, are removed when
-it's emitted. A buffered transaction without a marker loses its entries when the sequencer removes
-it (see below).
-
-The processor also declares `buffers`, the whole-transaction state of releases before per-event
-buffering. It's always empty; the processor declares it only to refuse a checkpoint from those
-releases (see `gg-configs/README.md`, "Migrating to per-event buffering state").
+A transaction's `transactions`, `events` and `positions` entries, and its `queue` entry, are
+removed when it's emitted or an operator skips it. A skip also adds a `skipped` entry. A buffered
+transaction without a marker loses its entries when the sequencer removes it (see below).
 
 ## Before You Start
 
@@ -46,11 +43,11 @@ releases (see `gg-configs/README.md`, "Migrating to per-event buffering state").
    `/opt/hadoop/hadoop-3.3.4/etc/hadoop/core-site.xml`, which sets
    `fs.defaultFS = hdfs://localhost:9411`. A bare `/tmp/...` path is then looked up in HDFS and
    fails with `Connection refused` (`Call From ... to localhost:9411`). Write
-   `file:///tmp/spark-checkpoints-ordered`, or add `spark.hadoop.fs.defaultFS file:///` to the
+   `file:///tmp/spark-checkpoints/orders/stream`, or add `spark.hadoop.fs.defaultFS file:///` to the
    note's `%spark.conf` paragraph.
-4. **Find the checkpoint path** in `job.output.checkpoint-location` in
-   `src/main/resources/transactional-cdc-processing.conf`. The default is
-   `/tmp/spark-checkpoints-ordered`. The directory only exists after the app has run.
+4. **Find the checkpoint path.** It's `job.output.stream.checkpoint` in the job config, or
+   `<job.output.checkpoint-root>/<job>/stream` by default. For the orders job, that's
+   `/tmp/spark-checkpoints/orders/stream`. The directory only exists after the app has run.
 5. **Match the Spark version.** Read with Spark 4.1.x. The state is stored in RocksDB with Spark
    4.1's format.
 
@@ -61,7 +58,7 @@ releases (see `gg-configs/README.md`, "Migrating to per-event buffering state").
 ```scala
 %spark
 spark.streams
-val ckpt = "file:///tmp/spark-checkpoints-ordered"
+val ckpt = "file:///tmp/spark-checkpoints/orders/stream"
 
 // Emission position: last emitted CSN, sequence numbers, blocked-since
 spark.read.format("statestore").option("stateVarName", "cursor").load(ckpt).show(false)
@@ -71,7 +68,7 @@ spark.read.format("statestore").option("stateVarName", "queue").load(ckpt)
   .orderBy("user_map_key").show(false)
 
 // Buffered transactions: summaries, then their events
-spark.read.format("statestore").option("stateVarName", "txs").load(ckpt).show(false)
+spark.read.format("statestore").option("stateVarName", "transactions").load(ckpt).show(false)
 spark.read.format("statestore").option("stateVarName", "events").load(ckpt).show(false)
 
 // Which operators and state stores the checkpoint holds
@@ -85,16 +82,19 @@ Register a temporary view per state variable. The views last for the session.
 ```sql
 %sql
 CREATE OR REPLACE TEMPORARY VIEW seq_cursor USING statestore
-OPTIONS (path 'file:///tmp/spark-checkpoints-ordered', stateVarName 'cursor');
+OPTIONS (path 'file:///tmp/spark-checkpoints/orders/stream', stateVarName 'cursor');
 
 CREATE OR REPLACE TEMPORARY VIEW seq_queue USING statestore
-OPTIONS (path 'file:///tmp/spark-checkpoints-ordered', stateVarName 'queue');
+OPTIONS (path 'file:///tmp/spark-checkpoints/orders/stream', stateVarName 'queue');
 
-CREATE OR REPLACE TEMPORARY VIEW seq_txs USING statestore
-OPTIONS (path 'file:///tmp/spark-checkpoints-ordered', stateVarName 'txs');
+CREATE OR REPLACE TEMPORARY VIEW seq_transactions USING statestore
+OPTIONS (path 'file:///tmp/spark-checkpoints/orders/stream', stateVarName 'transactions');
 
 CREATE OR REPLACE TEMPORARY VIEW seq_events USING statestore
-OPTIONS (path 'file:///tmp/spark-checkpoints-ordered', stateVarName 'events');
+OPTIONS (path 'file:///tmp/spark-checkpoints/orders/stream', stateVarName 'events');
+
+CREATE OR REPLACE TEMPORARY VIEW seq_skipped USING statestore
+OPTIONS (path 'file:///tmp/spark-checkpoints/orders/stream', stateVarName 'skipped');
 ```
 
 Run `spark.streams` in a `%spark` paragraph first (see [Before You Start](#before-you-start)).
@@ -154,22 +154,18 @@ The row with the lowest `seq` is the head. It equals `cursor.nextSeqToEmit`.
 ```sql
 SELECT user_map_key.value                       AS txn,
        user_map_value.metadata IS NOT NULL      AS has_marker,
-       user_map_value.receivedOrders            AS orders,
-       user_map_value.expectedOrders            AS orders_expected,
-       user_map_value.receivedOrderDetails      AS details,
-       user_map_value.expectedOrderDetails      AS details_expected,
-       user_map_value.receivedOrderLineItems    AS line_items,
-       user_map_value.expectedOrderLineItems    AS line_items_expected,
-       user_map_value.eventCount                AS events,
-       user_map_value.complete                  AS complete
-FROM seq_txs
+       user_map_value.received                  AS received,     -- per tracked table
+       user_map_value.expected                  AS expected,     -- from the marker
+       user_map_value.eventCount                AS events
+FROM seq_transactions
 ORDER BY txn;
 ```
 
 - `has_marker = false`: data events arrived, but the transaction's marker hasn't. These rows can't
   block output. They stay in state until the marker arrives, or until a transaction with a higher
   CSN is emitted, when the sequencer removes them (see below).
-- `complete` is the value of `TransactionSummary.isComplete` when the summary was last written.
+- A table missing from `received` or `expected` counts as 0. The transaction is complete when it
+  has a marker and the two match for every tracked table.
 
 ### Buffered transactions the sequencer will remove
 
@@ -182,12 +178,12 @@ removes them each time the cursor advances, at most 100,000 per step, and logs
 ```sql
 SELECT count(*)                                                             AS removable,
        min(CAST(substring_index(user_map_key.value, ':', -1) AS DECIMAL(38,0))) AS lowest_csn
-FROM seq_txs
+FROM seq_transactions
 WHERE CAST(substring_index(user_map_key.value, ':', -1) AS DECIMAL(38,0))
       < (SELECT CAST(value.lastEmittedCsn AS DECIMAL(38,0)) FROM seq_cursor);
 ```
 
-Use the scalar subquery as written. Joining `seq_txs` to `seq_cursor` instead fails with
+Use the scalar subquery as written. Joining `seq_transactions` to `seq_cursor` instead fails with
 `CANNOT_LOAD_STATE_STORE`, because the join reopens the same state stores concurrently.
 
 It stays above 0 between steps while more than 100,000 remain, and when no transaction has been
@@ -205,14 +201,10 @@ WITH head AS (
   LIMIT 1
 )
 SELECT h.txn,
-       t.user_map_value.receivedOrders          AS orders,
-       t.user_map_value.expectedOrders          AS orders_expected,
-       t.user_map_value.receivedOrderDetails    AS details,
-       t.user_map_value.expectedOrderDetails    AS details_expected,
-       t.user_map_value.receivedOrderLineItems  AS line_items,
-       t.user_map_value.expectedOrderLineItems  AS line_items_expected
+       t.user_map_value.received  AS received,
+       t.user_map_value.expected  AS expected
 FROM head h
-LEFT JOIN seq_txs t ON t.user_map_key.value = h.txn;
+LEFT JOIN seq_transactions t ON t.user_map_key.value = h.txn;
 ```
 
 The table whose received count is below its expected count is the one missing events. The app
@@ -221,8 +213,20 @@ logs the same information as an error once the head has been blocked longer than
 
 ```
 ERROR TransactionSequencer: Transaction <xid:csn> has blocked emission for <n>s; <k> transaction(s)
-queued behind it. Progress: Orders: a/b, Details: c/d, LineItems: e/f
+queued behind it. Progress: ORDERS: a/b, ORDER_DETAILS: c/d, ORDER_LINE_ITEMS: e/f
 ```
+
+### Transactions an operator skipped
+
+```sql
+SELECT user_map_key.value                     AS txn,
+       timestamp_millis(user_map_value.value) AS skipped_at
+FROM seq_skipped
+ORDER BY skipped_at;
+```
+
+Their marker and events are in `dropped_events` with reason `SKIPPED_BY_OPERATOR`. Input that
+arrived later has reason `LATE_FOR_SKIPPED_TRANSACTION`.
 
 ### Events of one transaction
 
@@ -244,7 +248,7 @@ Events are deduplicated on `pos` per table, so each `(table, pos)` appears once.
 
 | Option | Default | Use |
 |---|---|---|
-| `stateVarName` | (required for `transformWithState`) | `cursor`, `queue`, `txs`, `events` or `positions` |
+| `stateVarName` | (required for `transformWithState`) | `cursor`, `queue`, `transactions`, `events`, `positions` or `skipped` |
 | `batchId` | Latest committed batch | Read an earlier batch, within the checkpoint's retained history |
 | `operatorId` | `0` | The sequencer is the query's only stateful operator |
 
@@ -254,14 +258,14 @@ Read an earlier batch, for example to see the state before a transaction was emi
 spark.read.format("statestore")
   .option("stateVarName", "queue")
   .option("batchId", 5)
-  .load("file:///tmp/spark-checkpoints-ordered")
+  .load("file:///tmp/spark-checkpoints/orders/stream")
   .show(false)
 ```
 
 List the batches that can be read:
 
 ```bash
-ls /tmp/spark-checkpoints-ordered/commits
+ls /tmp/spark-checkpoints/orders/stream/commits
 ```
 
 ## Column Layout
@@ -270,9 +274,10 @@ ls /tmp/spark-checkpoints-ordered/commits
 |---|---|
 | `cursor` | `key` (`struct<value: string>`), `value` (`Cursor` struct), `partition_id` |
 | `queue` | `key`, `user_map_key` (`struct<value: bigint>`), `user_map_value` (`struct<value: string>`), `partition_id` |
-| `txs` | `key`, `user_map_key` (`struct<value: string>`), `user_map_value` (`TransactionSummary` struct), `partition_id` |
+| `transactions` | `key`, `user_map_key` (`struct<value: string>`), `user_map_value` (`TransactionSummary` struct), `partition_id` |
 | `events` | `key`, `user_map_key` (`struct<value: string>`), `user_map_value` (`DataChangeEvent` struct), `partition_id` |
 | `positions` | `key`, `user_map_key` (`struct<value: string>`), `user_map_value` (`struct<value: bigint>`), `partition_id` |
+| `skipped` | `key`, `user_map_key` (`struct<value: string>`), `user_map_value` (`struct<value: bigint>`), `partition_id` |
 
 Map state comes back one row per map entry. `key.value` is always `all`, the single grouping key.
 
@@ -283,17 +288,17 @@ Map state comes back one row per map entry. `key.value` is always `all`, the sin
 | `RpcEndpointNotFoundException: Cannot find endpoint: spark://StateStoreCoordinator@...` | No `StateStoreCoordinator` on the driver yet | Run `spark.streams` first |
 | `ConnectException: Call From ... to localhost:9411 ... Connection refused` | Bare path resolved against `fs.defaultFS = hdfs://localhost:9411` | Use `file:///...` |
 | `read_statestore` not found | Databricks-only function | Use the `statestore` data source |
-| Path does not exist | The app hasn't run, or its checkpoint was deleted | Start `TransactionalCdcProcessingApp`, or check `job.output.checkpoint-location` |
-| Empty `queue` and `txs` | Every queued transaction has been emitted | Expected when the sequencer has caught up. Check `cursor.lastEmittedCsn` |
-| App fails with "This checkpoint was written by a version that buffered whole transactions" | The checkpoint predates per-event buffering | Start on a new checkpoint; see `gg-configs/README.md`, "Migrating to per-event buffering state" |
+| Path does not exist | The app hasn't run, or its checkpoint was deleted | Start `TransactionalCdcProcessingApp`, or check `job.output.stream.checkpoint` |
+| Empty `queue` and `transactions` | Every queued transaction has been emitted | Expected when the sequencer has caught up. Check `cursor.lastEmittedCsn` |
 
 ## What Was Verified
 
 Tested with Spark 4.1.1:
 
-- On a copy of `/tmp/spark-checkpoints-ordered` (before per-event buffering): the `spark.streams`
+- On a copy of `/tmp/spark-checkpoints-ordered` (an older state layout): the `spark.streams`
   workaround, and reading `cursor` and `queue` through `format("statestore")`.
-- Every SQL statement in this document, run unchanged against a checkpoint from a local query
-  that left in-flight state. That state was a blocked head with 2 of 3 line items, a complete
-  transaction queued behind it, a transaction without a marker above the cursor, and one below
-  the cursor that had been removed. Each query returned the expected rows.
+- Every SQL statement in this document, run against a checkpoint from a local query, with only the
+  checkpoint path and `<xid:csn>` filled in. Its state held a blocked head with 2 of 3 line items,
+  a complete transaction queued behind it, transactions without a marker above the cursor, and a
+  transaction an operator had skipped. Each query returned the expected rows; nothing was
+  waiting to be removed, so that count was 0.

@@ -60,6 +60,14 @@ Any setting can be overridden with `-D` in `--driver-java-options`, for example
 The tables must exist first: `db/orders_stream.deltalake.sql` and `db/orders_current.deltalake.sql`
 are written from the job config by `scripts/cdc-model.sh ddl jobs/orders.conf` and run by `SeedJob`.
 
+Settings for blocked transactions and operator requests:
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `job.kafka.control-topic` | none (required) | Topic of operator requests to stage 1; every job config sets its own |
+| `job.ordering.blocked-alert-threshold` | 10 minutes | Log an error when the head transaction has been blocked this long |
+| `job.ordering.abend-after` | 30 minutes | Stop stage 1 when the head transaction has made no progress for this long, or `off`. Can't be shorter than the alert threshold |
+
 ## Input Topics
 
 ### CDC Event Format (orders, order_details, order_line_items)
@@ -156,7 +164,7 @@ The application writes to a Delta Lake table (`order_stream`) with nested arrays
 3. **Sequencing**: All events go to one stateful sequencer (`transformWithState` on a single key). It sees every in-flight transaction.
 4. **Buffering**: CDC events are buffered per transaction (`xid:csn`) in RocksDB state, deduplicated on GoldenGate `pos`
 5. **Completion Detection**: The transaction's marker gives the exact per-table event count. Deletes are filtered at the GoldenGate Extract, so they appear in neither the data nor the counts.
-6. **Ordering**: Markers are queued in metadata-topic offset order (commit order). Transactions are emitted from the head of the queue while the head is complete; an incomplete head blocks everything behind it and is never skipped.
+6. **Ordering**: Markers are queued in metadata-topic offset order (commit order). Transactions are emitted from the head of the queue while the head is complete; an incomplete head blocks everything behind it, and is skipped only if an operator requests it.
 7. **Joining**: When emitted, events are joined by ORDER_ID
 8. **Emission**: Denormalized records are written to Delta Lake. Each commit contains only transactions later than every earlier commit.
 
@@ -174,7 +182,24 @@ See [gg-configs/README.md](gg-configs/README.md) for setup and migration.
 If the head transaction stays incomplete longer than `job.ordering.blocked-alert-threshold`
 (default 10 minutes), the app logs an error with its `xid:csn`, its per-table progress and the
 number of transactions queued behind it. The check also runs without new input, on a timer every
-`job.ordering.check-interval`. Output stays halted until the head completes.
+`job.ordering.check-interval`.
+
+If the head then makes no progress for `job.ordering.abend-after` (default 30 minutes), the app
+stops with a non-zero exit code. The time counts from each start, and pauses while the topics of
+the tables that are missing events have unread messages. Turn off automatic restarts for this
+failure. To recover, either republish the missing events and restart, or skip the transaction:
+
+```
+-Djob.ordering.skip-transaction=<xid:csn>     # printed in the error
+-Djob.ordering.skip-reason=<text>             # optional
+```
+
+A skipped transaction is left out of the output entirely, and everything received for it goes to
+`dropped_events`. The request goes through the job's control topic (`job.kafka.control-topic`), which
+must already exist with exactly one partition and **limited write access**. It always starts at
+`earliest`, and renaming it needs a new checkpoint. See the operator runbook,
+[docs/BLOCKED-TRANSACTIONS.md](docs/BLOCKED-TRANSACTIONS.md), and the
+[control topic setup](gg-configs/README.md#control-topic).
 
 ## State Management
 
@@ -190,6 +215,7 @@ The app sets this provider itself before starting the query; `transformWithState
 State is persisted to the checkpoint location and survives application restarts. It holds:
 - per-transaction buffers keyed by `xid:csn`
 - the emission queue, in marker order
+- the transactions an operator skipped
 - a cursor recording the last emitted CSN and the xids emitted at it
 
 The query runs with a processing-time trigger (`job.ordering.trigger-interval`, default 10 s).

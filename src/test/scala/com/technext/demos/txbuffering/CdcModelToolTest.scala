@@ -56,6 +56,19 @@ class CdcModelToolTest {
   }
 
   @Test
+  def checkAndDdlNeedTheControlTopic(): Unit = {
+    val f = Files.createTempFile("no-control-topic", ".conf")
+    Files.writeString(f, TestModels.SingleTable.linesIterator.filterNot(_.contains("control-topic")).mkString("\n"))
+    val dir = Files.createTempDirectory("ddl")
+    Seq(Seq("check", f.toString), Seq("ddl", f.toString, dir.toString)).foreach { args =>
+      val (code, _, err) = run(args: _*)
+      assertThat(code).isEqualTo(1)
+      assertThat(err).contains("job.kafka.control-topic is missing or blank")
+    }
+    assertThat(dir.toFile.list().length).isEqualTo(0)
+  }
+
+  @Test
   def checkAcceptsAValidJob(): Unit = {
     val (code, out, _) = run("check", "jobs/orders.conf")
     assertThat(code).isEqualTo(0)

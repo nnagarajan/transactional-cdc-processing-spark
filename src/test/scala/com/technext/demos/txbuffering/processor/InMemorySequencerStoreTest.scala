@@ -57,4 +57,18 @@ class InMemorySequencerStoreTest {
     assertThat(store.count("getEvent")).isEqualTo(0L)
     assertThat(store.writes).isEqualTo(2L)
   }
+
+  @Test
+  def skippedTransactionsAreRememberedAndCounted(): Unit = {
+    val store = new InMemorySequencerStore
+    assertThat(store.isSkipped("x1:100")).isFalse
+
+    store.putSkipped("x1:100", 5L)
+
+    assertThat(store.isSkipped("x1:100")).isTrue
+    assertThat(store.isSkipped("x2:100")).isFalse
+    assertThat(store.skipped("x1:100")).isEqualTo(5L)
+    assertThat(store.count("isSkipped")).isEqualTo(3L)
+    assertThat(store.writes).isEqualTo(1L)
+  }
 }

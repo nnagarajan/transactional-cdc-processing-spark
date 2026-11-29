@@ -36,6 +36,8 @@ skill if they disagree:
   required. A column with no `source` is **derived** and needs `job.output.transform` (a hand-written
   `StreamTransform` class). Keys, `version` and `root-key` refer to **source** names, and each must
   be the source of a declared column of that entity.
+- Control topic: `job.kafka.control-topic`, the Kafka topic of operator requests to stage 1.
+  Required, with no shared default. It can't also be an entity topic or the metadata topic.
 - Output: `job.output.stream.table` (stage 1, SCD2-style one row per transaction and root key) and
   `job.output.current.table` (stage 2, one row per root key). Both fully qualified
   (`catalog.schema.table`).
@@ -61,6 +63,9 @@ correct it. Ask in this order, one round per group:
    (e.g. `dev.appuser.orders.json`), and ask to confirm or edit.
 5. Only if different from `cdc-defaults.conf`: bootstrap servers, metadata topic
    (default `dev.transaction_metadata_json`, shared by all jobs).
+   Always ask for the **control topic**: propose `dev.cdc_control.<job>`, one per job. Check
+   `jobs/*.conf` for other jobs using it and warn, and make sure it isn't one of this job's entity
+   topics or the metadata topic. Don't create it.
 
 **C. Columns, per table.** Ask how to get the column list (offer these options):
 - **Paste Oracle DDL or `DESC` output** (most reliable for types).
@@ -146,6 +151,8 @@ Skeleton:
 job {
   name = <job>
 
+  kafka.control-topic = "<control topic>"    # required
+
   model.entities = [
     {
       name = <rootName>
@@ -217,6 +224,8 @@ Tell the user what was written and what's left, without doing any of it:
   (`spark-sql -f` after replacing `{{CATALOG_SCHEMA}}`). Warn that `SeedJob` runs every
   `db/*.deltalake.sql`, including the orders scripts, which drop and recreate `order_stream` and
   `orders_current`.
+- **Create the control topic** with exactly one partition, and limit write access to operators and
+  the account that runs stage 1, because anyone who can write to it can request a skip.
 - **GoldenGate**: the data replicat (`kc`) must publish each table to its topic. Markers need no
   change; every job reads the shared metadata topic and counts only its own tables.
 - **Run** both apps with `-Dconfig.file=jobs/<job>.conf` (VM option in IntelliJ). Optional

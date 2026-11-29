@@ -54,11 +54,11 @@ All rows share one grouping key, so a single `TransactionOrderingProcessor` (`tr
 1. Data events of the job's tracked tables (`JobModel.trackedTables`, names without schema) are buffered per transaction (`xid:csn`): a small `TransactionSummary` (marker, expected and received count per tracked table, event count) plus one state entry per event, deduplicated on `(table, pos)` by key lookup. Buffering is linear in transaction size; each event is written once and read once. Events of other tables are dropped as `UNKNOWN_TABLE`; a marker's counts for other tables are ignored, so jobs can share the metadata topic
 2. Markers (transaction metadata) must come from partition 0 of the metadata topic, or the query fails. They are queued in Kafka offset order, which is commit order. Duplicate markers are ignored.
 3. After each batch (and on a timer), transactions are emitted from the head of the queue while the summary is complete, meaning exact per-table counts. Each is emitted as one model-independent `TRANSACTION` row (`EmittedTransaction`: xid, csn, processedTs, events in tracked-table then buffered order); `StreamShaper` turns them into stream records in `foreachBatch`, outside the single-task operator.
-4. An incomplete head blocks all later transactions and is never skipped. An error is logged once it has been blocked longer than `job.ordering.blocked-alert-threshold`.
-5. Events and markers for already-emitted transactions are dropped. The `Cursor` tracks the last emitted CSN (compared numerically) and the xids emitted at it.
-6. Every drop (replays, duplicates, unknown tables, purged buffers without a marker, unusable Kafka messages) is returned in `SequencerResult.dropped` and written to `dropped_events` with its reason and the job name (`job.output.dropped-events.*`; `enabled = false` only logs drops)
+4. An incomplete head blocks all later transactions and is never skipped automatically. An operator's request on the control topic (`SkipRequest`) skips exactly one `xid:csn`, and only if it is still the incomplete head after emission, nothing was emitted in that step, and it has been blocked for at least the request's `minBlockedMs`. Otherwise the request is rejected, never kept. These decisions must depend only on state, batch input and batch time, because Delta ignores a rerun's writes. An error is logged once it has been blocked longer than `job.ordering.blocked-alert-threshold`.
+5. Input for a skipped transaction is dropped as `LATE_FOR_SKIPPED_TRANSACTION` (checked before replays). Events and markers for already-emitted transactions are dropped. The `Cursor` tracks the last emitted CSN (compared numerically) and the xids emitted at it.
+6. Every drop (replays, duplicates, unknown tables, purged buffers without a marker, unusable Kafka messages, skipped transactions and their late input) is returned in `SequencerResult.dropped` and written to `dropped_events` with its reason and the job name (`job.output.dropped-events.*`; `enabled = false` only logs drops)
 
-State: `MapState` `transactions` (`xid:csn` → `TransactionSummary`), `events` (`xid:csn#i` → event, in buffered order), `positions` (`xid:csn|TABLE|pos` → `i`), `queue` (sequence number → `xid:csn`), `ValueState[Cursor]`. A summary read back from state holds unmodifiable maps: copy before mutating. The sink uses a processing-time trigger (`job.ordering.trigger-interval`), because Spark 4.x `transformWithState` in processing-time mode otherwise runs empty batches back to back. Tests therefore wait on query progress, not `processAllAvailable()`.
+State: `MapState` `transactions` (`xid:csn` → `TransactionSummary`), `events` (`xid:csn#i` → event, in buffered order), `positions` (`xid:csn|TABLE|pos` → `i`), `queue` (sequence number → `xid:csn`), `skipped` (`xid:csn` → time, never removed), `ValueState[Cursor]`. A summary read back from state holds unmodifiable maps: copy before mutating. The sink uses a processing-time trigger (`job.ordering.trigger-interval`), because Spark 4.x `transformWithState` in processing-time mode otherwise runs empty batches back to back. Tests therefore wait on query progress, not `processAllAvailable()`.
 
 ### Key Classes
 
@@ -72,8 +72,11 @@ State: `MapState` `transactions` (`xid:csn` → `TransactionSummary`), `events` 
 | `StreamShaper` | Emitted transactions → stream records (explode, typed per-entity structs with before images, compound-key extraction, group by key); counts cast failures, warns once about undeclared columns |
 | `StreamTransform` | Trait for hand-written stage 1 logic, named by `job.output.transform`; output must match the stream schema |
 | `CdcOutputSink` | Writes each micro-batch: shaped (and transformed) records to the stream table, then drop records (with `jobName`) to `dropped_events`; both idempotent via Delta `txnAppId` (query id from the checkpoint) and `txnVersion = batchId`. `requireTableSchema` is the startup check |
-| `SequencerOutput` / `EmittedTransaction` / `DroppedEvent` | Envelope output of the stateful operator (a `TRANSACTION` or a `DroppedEvent`); `DroppedEvent` mirrors the `dropped_events` table |
+| `SequencerOutput` / `EmittedTransaction` / `DroppedEvent` | Envelope output of the stateful operator (a `TRANSACTION`, a `DroppedEvent`, or one `HeadStatus` per step for the driver, never written); `DroppedEvent` mirrors the `dropped_events` table |
 | `TransactionOrderingProcessor` | `StatefulProcessor` adapter; `orderTransactions()` wires `transformWithState` (classic Spark only) |
+| `AbendMonitor` / `QuerySupervisor` | Driver only: decide that a blocked head made no progress for `job.ordering.abend-after`, using only committed batches and Kafka backlog from query progress. Then stop the query and Spark, and throw `BlockedTransactionException` from `main`. Never fail a batch for this: a restart would rerun it with the same input forever |
+| `SkipArguments` / `StageOneStartup` / `ControlTopic` | The `-D`-only skip arguments; startup order (settings, tables, control topic, publish the request, start the query); checking and publishing to the control topic |
+| `SkipRequest` | A control topic request and its parser, which never throws; holds `minBlockedMs`, so a rerun decides the same |
 | `TransactionSequencer` | Pure sequencing logic: accept/drop rules, emission walk, blocked tracking |
 | `CdcRows` | Converts union rows into `DataChangeEvent` / `TransactionMetadata` / sequencer inputs |
 | `CdcJsonParsing` | Parses the GoldenGate JSON topics; a metadata message may hold one marker object or an array of markers (kept with Kafka offset and index). Every row carries its Kafka topic/partition/offset; unusable messages become `RAW_DROP` rows |
@@ -102,6 +105,7 @@ Per entity, as the job config names them, plus the shared metadata topic (`job.k
 - `dev.appuser.order_details.json`
 - `dev.appuser.order_line_items.json`
 - `dev.transaction_metadata_json`
+- `dev.cdc_control.orders` (control topic, `job.kafka.control-topic`: required in every job config, no shared default)
 
 ### Spark Configuration
 
@@ -132,7 +136,7 @@ spark-submit \
 
 ## Known Limitations
 
-- A transaction that never completes (lost event or marker) halts all output until someone intervenes; it is alerted on, never skipped
+- A transaction that never completes (lost event or marker) halts all output until someone intervenes; it is alerted on, stops stage 1 after `job.ordering.abend-after`, and is skipped only if an operator requests it (runbook: [docs/BLOCKED-TRANSACTIONS.md](docs/BLOCKED-TRANSACTIONS.md)). A marker outage with nothing queued is not detected
 - Transaction assembly runs as a single task (one global key), so it does not scale out
 - Data events whose marker never arrives (for example history from before the metadata topic existed) stay buffered until a transaction with a higher CSN is emitted; then the sequencer removes them, at most 100,000 per step. They never block output. There is no time-based TTL
 - The metadata topic must have exactly one partition, and markers must arrive in commit (CSN-nondecreasing) order; a marker below the last emitted CSN is dropped with a WARN

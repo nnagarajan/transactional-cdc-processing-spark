@@ -7,7 +7,7 @@
  */
 package com.technext.demos.txbuffering.model.generic
 
-import java.{util => ju}
+import java.{lang => jl, util => ju}
 
 import scala.beans.BeanProperty
 
@@ -39,6 +39,20 @@ class DataChangeEvent extends Serializable {
 
   @BeanProperty var before: ju.Map[String, String] = _
   @BeanProperty var after: ju.Map[String, String] = _
+
+  /** Where the event was read from in Kafka; set when the sequencer buffers it, null until then. */
+  @BeanProperty var kafkaTopic: String = _
+  @BeanProperty var kafkaPartition: jl.Integer = _
+  @BeanProperty var kafkaOffset: jl.Long = _
+
+  /** Records where the event was read from. */
+  def readFrom(source: KafkaSource): Unit = {
+    kafkaTopic = source.topic
+    kafkaPartition = source.partition
+    kafkaOffset = source.offset
+  }
+
+  def kafkaSource: KafkaSource = KafkaSource(kafkaTopic, kafkaPartition, kafkaOffset)
 
   def tableName: String =
     if (table != null && table.contains(".")) table.substring(table.indexOf('.') + 1)

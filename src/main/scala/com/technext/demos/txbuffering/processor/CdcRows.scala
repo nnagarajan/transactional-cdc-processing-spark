@@ -20,6 +20,11 @@ object CdcRows {
   val MetadataEventType = "METADATA"
   /** Event type CdcJsonParsing gives a message that could not be used (no xid/csn, or not JSON). */
   val RawDropEventType = "RAW_DROP"
+  /**
+   * Event type of a control topic message. A data event's type is its table name, and an unquoted
+   * Oracle name can't start with '#', so no table's events are taken for requests.
+   */
+  val ControlEventType = "#CONTROL"
 
   def toSequencerInput(row: Row): SequencerInput =
     if (RawDropEventType == row.getAs[String]("event_type"))
@@ -28,6 +33,8 @@ object CdcRows {
     else if (MetadataEventType == row.getAs[String]("event_type"))
       MarkerInput(toMetadata(row), row.getAs[Int]("marker_partition"), row.getAs[Long]("marker_offset"),
         markerIndex(row), optional[String](row, "source_topic"))
+    else if (ControlEventType == row.getAs[String]("event_type"))
+      ControlInput(optional[String](row, "raw_value"), source(row))
     else DataInput(toDataChangeEvent(row), source(row))
 
   /** Where the row was read from; fields are null when the row has no source columns. */

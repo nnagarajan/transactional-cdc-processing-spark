@@ -11,7 +11,7 @@ import java.{util => ju}
 
 import scala.beans.BeanProperty
 
-import com.technext.demos.txbuffering.model.generic.TransactionMetadata
+import com.technext.demos.txbuffering.model.generic.{KafkaSource, TransactionMetadata}
 
 /**
  * What state keeps per buffered transaction besides its events: the marker (once it arrives),
@@ -32,6 +32,12 @@ class TransactionSummary extends Serializable {
   @BeanProperty var received: ju.Map[String, Integer] = new ju.HashMap[String, Integer]()
   @BeanProperty var eventCount: Int = 0
 
+  /** Where the marker was read from in Kafka. */
+  @BeanProperty var markerTopic: String = _
+  @BeanProperty var markerPartition: Integer = _
+  @BeanProperty var markerOffset: java.lang.Long = _
+  @BeanProperty var markerIndex: Integer = _
+
   private var _metadata: TransactionMetadata = _
 
   def getMetadata: TransactionMetadata = _metadata
@@ -39,13 +45,19 @@ class TransactionSummary extends Serializable {
   /** Bean setter; use [[acceptMarker]] to record a marker. */
   def setMetadata(metadata: TransactionMetadata): Unit = _metadata = metadata
 
-  /** Records the transaction's marker and the counts it declares for the tracked tables. */
-  def acceptMarker(metadata: TransactionMetadata, tracked: Seq[String]): Unit = {
+  /** Records the transaction's marker, where it was read from, and the counts it declares for the tracked tables. */
+  def acceptMarker(metadata: TransactionMetadata, tracked: Seq[String], source: KafkaSource = KafkaSource.Unknown): Unit = {
     _metadata = metadata
+    markerTopic = source.topic
+    markerPartition = source.partition
+    markerOffset = source.offset
+    markerIndex = source.markerIndex
     expected = TransactionCompletion.expectedBy(metadata, tracked)
   }
 
   def hasMarker: Boolean = _metadata != null
+
+  def markerSource: KafkaSource = KafkaSource(markerTopic, markerPartition, markerOffset, markerIndex)
 
   /**
    * Counts one more accepted event of the given tracked table (name without schema) and returns

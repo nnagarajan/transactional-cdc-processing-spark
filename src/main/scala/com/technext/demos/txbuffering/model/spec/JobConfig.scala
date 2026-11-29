@@ -53,8 +53,8 @@ final case class OutputConfig(
     checkpointRoot: Option[String])
 
 /**
- * A job's model as written in its config (`job.name`, `job.model.entities`, `job.output`), plus
- * the shared settings it depends on. Parsing never fails: anything missing or of the wrong type
+ * A job's model as written in its config (`job.name`, `job.model.entities`, `job.output`, its
+ * control topic), plus the shared settings it depends on. Parsing never fails: anything missing or of the wrong type
  * is recorded in `parseErrors`, so that [[ModelResolver]] reports every problem together.
  */
 final case class JobConfig(
@@ -62,6 +62,8 @@ final case class JobConfig(
     entities: Seq[EntityConfig],
     output: OutputConfig,
     timestampFormat: String,
+    controlTopic: Option[String],
+    metadataTopic: Option[String],
     startingOffsetKeys: Seq[String],
     parseErrors: Seq[String])
 
@@ -105,6 +107,8 @@ object JobConfig {
       entities = entities,
       output = output,
       timestampFormat = str(config, "job.source.timestamp-format").getOrElse(DefaultTimestampFormat),
+      controlTopic = str(config, "job.kafka.control-topic"),
+      metadataTopic = str(config, "job.kafka.metadata-topic"),
       startingOffsetKeys = offsetKeys,
       parseErrors = errors.result())
   }

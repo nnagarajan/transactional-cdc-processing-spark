@@ -39,15 +39,18 @@ final case class DataInput(event: DataChangeEvent, source: KafkaSource = KafkaSo
 final case class RawDropInput(reason: String, rawValue: String, xid: String, csn: String, source: KafkaSource)
     extends SequencerInput
 
+/** A message read from the job's control topic, not yet parsed (see [[SkipRequest]]). */
+final case class ControlInput(json: String, source: KafkaSource) extends SequencerInput
+
 /** The head-of-line transaction has blocked emission for longer than the configured threshold. */
 final case class BlockedAlert(headTxKey: String, progress: String, queuedBehind: Long, blockedForMs: Long)
 
 /**
- * Transactions emitted by one sequencer step, in emission order, plus any blocked alert, plus a
- * record of every input the step dropped.
+ * Transactions emitted by one sequencer step, in emission order, plus any blocked alert, a record
+ * of every input the step dropped, and the status of the queue head after the step.
  */
 final case class SequencerResult(emitted: Seq[TransactionState], alert: Option[BlockedAlert],
-    dropped: Seq[DroppedEvent] = Seq.empty)
+    dropped: Seq[DroppedEvent] = Seq.empty, head: HeadStatus = HeadStatus.clear)
 
 /**
  * Emits complete transactions strictly in the order their markers arrive on the
@@ -66,13 +69,22 @@ final case class SequencerResult(emitted: Seq[TransactionState], alert: Option[B
  *    accepting an event, checking completeness and detecting a duplicate cost the same whatever
  *    the transaction's size. Each event is written once and read once, on emission or removal.
  *  - After each step, transactions are emitted from the queue head while the head is complete.
- *    An incomplete head blocks everything behind it; it is never skipped.
+ *    An incomplete head blocks everything behind it, and is never skipped automatically.
+ *  - An operator can request that one transaction be skipped, through the control topic. After
+ *    everything that can be emitted has been, a request is accepted only if its transaction is
+ *    the incomplete head, nothing was emitted in this step, and the head has been blocked for at
+ *    least the request's `minBlockedMs`. Otherwise it is rejected and logged, never kept for
+ *    later. At most one transaction is skipped per step. Requests never fail processing.
+ *  - A skipped transaction's marker and events are dropped as SKIPPED_BY_OPERATOR, emission
+ *    continues behind it, and C doesn't change. Tracked-table events and markers that arrive for
+ *    it later are dropped as LATE_FOR_SKIPPED_TRANSACTION. That is checked before replays, whose
+ *    rows can be summarized without their images.
  *  - When C advances, buffers with a CSN below C are removed: they have no marker (a queued
  *    transaction never has a CSN below C), and any marker for them would now be dropped as a replay.
  *    This clears data that never gets a marker, such as history from before markers existed.
  */
 class TransactionSequencer(store: SequencerStore, trackedTables: Seq[String], blockedAlertThresholdMs: Long,
-    clock: () => Long, summarizeReplays: Boolean = false) extends Logging {
+    clock: () => Long, summarizeReplays: Boolean = false, jobName: String = "") extends Logging {
 
   private val tracked: Set[String] = trackedTables.toSet
 
@@ -81,6 +93,7 @@ class TransactionSequencer(store: SequencerStore, trackedTables: Seq[String], bl
     val cursor = store.getCursor
     val dropped = mutable.ArrayBuffer[DroppedEvent]()
     val markers = mutable.ArrayBuffer[MarkerInput]()
+    val controls = mutable.ArrayBuffer[ControlInput]()
 
     inputs.foreach {
       case m: MarkerInput =>
@@ -91,6 +104,7 @@ class TransactionSequencer(store: SequencerStore, trackedTables: Seq[String], bl
               "Recreate the topic with a single partition (see gg-configs/README.md).")
         markers += m
       case d: DataInput => acceptData(cursor, d, dropped)
+      case c: ControlInput => controls += c
       case r: RawDropInput =>
         logger.warn(s"Dropping unusable message at ${r.source.topic}:${r.source.partition}:${r.source.offset} (${r.reason})")
         dropped += DroppedEvent.ofRawMessage(r.reason, r.rawValue, r.xid, r.csn, cursor.lastEmittedCsn, r.source)
@@ -102,19 +116,94 @@ class TransactionSequencer(store: SequencerStore, trackedTables: Seq[String], bl
     markers.sortBy(m => (m.offset, m.index)).foreach(acceptMarker(cursor, _, dropped))
 
     val csnBefore = cursor.lastEmittedCsn
-    val emitted = emitReady(cursor)
+    val ready = emitReady(cursor)
+    // A request can skip only a head that this step's input didn't complete
+    val skipped = processControls(cursor, controls.toSeq, ready.nonEmpty, dropped)
+    val emitted = if (skipped) emitReady(cursor) else ready // an accepted skip means ready was empty
     if (cursor.lastEmittedCsn != null && cursor.lastEmittedCsn != csnBefore) purgeBelow(cursor.lastEmittedCsn, dropped)
-    val alert = trackBlocked(cursor, emitted.nonEmpty)
+    val alert = trackBlocked(cursor, emitted.nonEmpty || skipped)
     store.putCursor(cursor)
-    SequencerResult(emitted, alert, if (summarizeReplays) summarize(dropped.toSeq) else dropped.toSeq)
+    SequencerResult(emitted, alert, if (summarizeReplays) summarize(dropped.toSeq) else dropped.toSeq,
+      headStatus(cursor))
   }
 
   /** Re-evaluates emission and blocking with no new input (timer expiry). */
   def onTimer(): SequencerResult = process(Iterator.empty)
 
+  /**
+   * Accepts or rejects each control request, in Kafka order. Returns whether a transaction was
+   * skipped. Decides only from state, the step's input and its clock, so a rerun decides the same.
+   */
+  private def processControls(cursor: Cursor, controls: Seq[ControlInput], emittedAny: Boolean,
+      dropped: mutable.Buffer[DroppedEvent]): Boolean = {
+    var skippedKey: Option[String] = None
+    // Nulls (unknown positions) sort first; more than one partition is unexpected, but never an error
+    val ordered = controls.sortBy(c => (Option(c.source.partition).map(_.intValue).getOrElse(-1),
+      Option(c.source.offset).map(_.longValue).getOrElse(-1L)))
+    ordered.foreach { c =>
+      val at = s"${c.source.topic}:${c.source.partition}:${c.source.offset}"
+      SkipRequest.parse(c.json, jobName) match {
+        case SkipRequest.OtherJob => logger.debug(s"Ignoring a control request for another job at $at")
+        case SkipRequest.Unusable(reason) =>
+          logger.warn(s"Rejecting the control message at $at: it is unusable ($reason)")
+          dropped += DroppedEvent.ofRawMessage(reason, c.json, null, null, cursor.lastEmittedCsn, c.source)
+        case SkipRequest.Invalid(problem) =>
+          logger.warn(s"Rejecting the control request at $at: $problem. Request: ${c.json}")
+        case SkipRequest.Valid(request) =>
+          rejection(cursor, request, emittedAny, skippedKey) match {
+            case Some(why) => logger.warn(s"Rejecting the request at $at to skip ${request.txKey}: $why")
+            case None =>
+              skipHead(cursor, request, dropped)
+              skippedKey = Some(request.txKey)
+          }
+      }
+    }
+    skippedKey.isDefined
+  }
+
+  /** Why a valid request can't be accepted, or None if it can. */
+  private def rejection(cursor: Cursor, request: SkipRequest, emittedAny: Boolean,
+      skippedInStep: Option[String]): Option[String] = {
+    val head = if (cursor.queueDepth > 0) store.queueGet(cursor.nextSeqToEmit) else None
+    val blockedFor = clock() - cursor.blockedSinceMs
+    if (store.isSkipped(request.txKey)) Some("it was already skipped")
+    else if (skippedInStep.isDefined) Some(s"${skippedInStep.get} was already skipped in this step")
+    else if (isReplay(cursor, request.xid, request.csn))
+      Some(s"it was already emitted, or is below the last emitted CSN ${cursor.lastEmittedCsn}")
+    else if (!head.contains(request.txKey))
+      Some(s"it is not the blocked head; ${head.fold("nothing is queued")(h => s"the head is $h")}")
+    else if (emittedAny || cursor.blockedSinceMs < 0) Some("it only just became the blocked head")
+    else if (blockedFor < request.minBlockedMs)
+      Some(s"it has been blocked for ${blockedFor}ms, less than the required ${request.minBlockedMs}ms")
+    else None
+  }
+
+  /** Drops the head transaction and everything buffered for it, and records that it was skipped. */
+  private def skipHead(cursor: Cursor, request: SkipRequest, dropped: mutable.Buffer[DroppedEvent]): Unit = {
+    val key = request.txKey
+    val summary = store.getSummary(key).getOrElse(
+      throw new IllegalStateException(s"Queued transaction $key has no buffer"))
+    dropped += DroppedEvent.ofSkippedMarker(summary.getMetadata,
+      TransactionCompletion.counts(summary.received, trackedTables), request.reason, cursor.lastEmittedCsn,
+      summary.markerSource)
+    removeTransaction(key, summary)(e =>
+      dropped += DroppedEvent.ofEvent(e, Reason.SkippedByOperator, cursor.lastEmittedCsn, e.kafkaSource))
+    store.queueRemove(cursor.nextSeqToEmit)
+    cursor.nextSeqToEmit += 1
+    store.putSkipped(key, clock())
+    logger.warn(s"Skipped transaction $key at an operator's request" +
+      s"${request.reason.fold("")(r => s" ($r)")}. Progress: ${summary.progress(trackedTables)}")
+  }
+
   private def acceptMarker(cursor: Cursor, m: MarkerInput, dropped: mutable.Buffer[DroppedEvent]): Unit = {
     val md = m.metadata
     val key = TransactionSequencer.txKey(md.xid, md.csn)
+
+    if (store.isSkipped(key)) {
+      logger.info(s"Dropping marker $key at offset ${m.offset}: an operator skipped the transaction")
+      dropped += DroppedEvent.ofMarker(md, Reason.LateForSkipped, cursor.lastEmittedCsn, m.source)
+      return
+    }
 
     if (isReplay(cursor, md.xid, md.csn)) {
       val reason = replayReason(cursor, md.csn)
@@ -135,7 +224,7 @@ class TransactionSequencer(store: SequencerStore, trackedTables: Seq[String], bl
     }
 
     val summary = existing.getOrElse(TransactionSummary(md.xid, md.csn))
-    summary.acceptMarker(md, trackedTables)
+    summary.acceptMarker(md, trackedTables, m.source)
     store.putSummary(key, summary)
     store.queuePut(cursor.nextSeqToAssign, key)
     cursor.nextSeqToAssign += 1
@@ -143,13 +232,18 @@ class TransactionSequencer(store: SequencerStore, trackedTables: Seq[String], bl
 
   private def acceptData(cursor: Cursor, d: DataInput, dropped: mutable.Buffer[DroppedEvent]): Unit = {
     val e = d.event
+    val key = TransactionSequencer.txKey(e.xid, e.csn)
+    val table = e.tableName
+    if (tracked.contains(table) && store.isSkipped(key)) {
+      logger.info(s"Dropping event pos=${e.pos} of $table for $key: an operator skipped the transaction")
+      dropped += DroppedEvent.ofEvent(e, Reason.LateForSkipped, cursor.lastEmittedCsn, d.source)
+      return
+    }
     if (isReplay(cursor, e.xid, e.csn)) {
       logger.debug(s"Dropping event pos=${e.pos} for already emitted transaction ${e.xid}:${e.csn}")
       dropped += DroppedEvent.ofEvent(e, replayReason(cursor, e.csn), cursor.lastEmittedCsn, d.source)
       return
     }
-    val key = TransactionSequencer.txKey(e.xid, e.csn)
-    val table = e.tableName
     if (!tracked.contains(table)) {
       logger.debug(s"Ignoring event pos=${e.pos} for $key: table ${e.table} is not tracked")
       dropped += DroppedEvent.ofEvent(e, Reason.UnknownTable, cursor.lastEmittedCsn, d.source)
@@ -160,6 +254,7 @@ class TransactionSequencer(store: SequencerStore, trackedTables: Seq[String], bl
     } else {
       val summary = store.getSummary(key).getOrElse(TransactionSummary(e.xid, e.csn))
       val index = summary.recordEvent(table)
+      e.readFrom(d.source)
       store.putEvent(key, index, e)
       if (e.pos != null) store.putPosition(key, table, e.pos, index)
       store.putSummary(key, summary)
@@ -232,6 +327,16 @@ class TransactionSequencer(store: SequencerStore, trackedTables: Seq[String], bl
     }
     store.removeSummary(key)
   }
+
+  private def headStatus(cursor: Cursor): HeadStatus =
+    if (cursor.queueDepth == 0) HeadStatus.clear
+    else {
+      val key = store.queueGet(cursor.nextSeqToEmit).get
+      val summary = store.getSummary(key).get
+      val tables = trackedTables.map(t =>
+        (t, TransactionCompletion.count(summary.received, t), TransactionCompletion.count(summary.expected, t)))
+      HeadStatus(summary.xid, summary.csn, tables, cursor.queueDepth - 1)
+    }
 
   private def trackBlocked(cursor: Cursor, emittedAny: Boolean): Option[BlockedAlert] = {
     if (emittedAny || cursor.queueDepth == 0) {

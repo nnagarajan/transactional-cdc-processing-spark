@@ -10,7 +10,7 @@ package com.technext.demos.txbuffering
 import com.typesafe.config.Config
 import org.apache.logging.log4j.scala.Logging
 import org.apache.spark.sql.{Dataset, Row, SparkSession}
-import org.apache.spark.sql.streaming.{OutputMode, Trigger}
+import org.apache.spark.sql.streaming.{OutputMode, StreamingQuery, Trigger}
 
 import com.technext.demos.txbuffering.model.spec.{JobModel, ModelResolver, Schemas}
 import com.technext.demos.txbuffering.processor.{SequencerOutput, TransactionOrderingProcessor}
@@ -34,7 +34,10 @@ object TransactionalCdcProcessingApp extends App with Logging {
 
   val kafkaBootstrapServers = config.getString("job.kafka.bootstrap-servers")
   val checkpointLocation = model.streamCheckpoint
-  val blockedAlertThresholdMs = config.getDuration("job.ordering.blocked-alert-threshold").toMillis
+
+  // Validates every setting and the skip arguments before anything is connected to or published
+  val settings = StageOneSettings(config, AppConfig.loadJobWithoutProperties(SkipArguments.Keys), model, sys.props.get)
+  val blockedAlertThresholdMs = settings.alertThresholdMs
   val checkIntervalMs = config.getDuration("job.ordering.check-interval").toMillis
   val triggerIntervalMs = config.getDuration("job.ordering.trigger-interval").toMillis
 
@@ -43,62 +46,80 @@ object TransactionalCdcProcessingApp extends App with Logging {
   logger.info(s"Checkpoint Location: $checkpointLocation")
   logger.info(s"Stream table: ${model.streamTable}")
   logger.info(s"Tracked tables: ${model.trackedTables.mkString(", ")}")
-  logger.info(s"Blocked-transaction alert threshold: ${blockedAlertThresholdMs}ms, check interval: ${checkIntervalMs}ms, trigger interval: ${triggerIntervalMs}ms")
+  logger.info(s"Blocked-transaction alert threshold: ${blockedAlertThresholdMs}ms, check interval: ${checkIntervalMs}ms, trigger interval: ${triggerIntervalMs}ms, " +
+    s"abend after: ${settings.abendAfterMs.fold("off")(ms => s"${ms}ms")}")
+  logger.info(s"Control topic: ${model.controlTopic}")
 
   // Per-source starting positions (new checkpoint only) and per-batch limits; validated before any query starts
-  val sources: Seq[(String, String, KafkaSourceOptions.SourceOptions)] = KafkaSourceOptions.forJob(config, model)
+  val sources: Seq[(String, String, KafkaSourceOptions.SourceOptions)] = settings.sources
   sources.foreach { case (key, topic, o) =>
     logger.info(s"Kafka source '$key' ($topic): startingOffsets=${o.startingOffsets}, " +
       s"maxOffsetsPerTrigger=${o.maxOffsetsPerTrigger.map(_.toString).getOrElse("none")}")
   }
 
-  val droppedEvents = DroppedEventsSettings(config)
+  val droppedEvents = settings.droppedEvents
   logger.info(s"Dropped events: enabled=${droppedEvents.enabled}, table=${droppedEvents.tableName}, " +
     s"replay-detail=${if (droppedEvents.summarizeReplays) "summary" else "full"}")
 
   val spark = SparkSessionCreator.getSpark(config)
   spark.sparkContext.setLogLevel(config.getString("spark.log-level"))
-  CdcOutputSink.requireTableSchema(spark, model.streamTable, Schemas.streamSchema(model), model.name)
-  CdcOutputSink.checkDroppedEventsTable(spark, droppedEvents)
 
-  // One parsed stream per entity, tagged with its table, plus the markers. Messages without
-  // xid/csn are not filtered here: the parser marks them RAW_DROP and the sequencer records them
-  // as dropped.
-  val entityEvents: Seq[Dataset[Row]] = model.entities.map { e =>
-    CdcJsonParsing.parseDataChangeEvents(readKafkaStream(spark, e.name), e.table)
-  }
-  val txMetadataEvents = CdcJsonParsing.parseTransactionMetadata(readKafkaStream(spark, ModelResolver.MetadataSourceKey))
-  val allEvents = (entityEvents :+ txMetadataEvents).reduce(_ union _)
+  // Stops this application when the head transaction makes no progress (job.ordering.abend-after)
+  val abendMonitor = new AbendMonitor(settings.abendAfterMs, model.entities.map(e => e.table -> e.topic).toMap,
+    () => System.nanoTime() / 1000000L)
+  spark.streams.addListener(QuerySupervisor.listener(abendMonitor))
 
-  // Assemble transactions and emit them in commit order (single global sequencer). The output
-  // holds the emitted transactions and a record of every dropped input.
-  val output: Dataset[SequencerOutput] = TransactionOrderingProcessor.orderTransactions(
-    allEvents, model.trackedTables, blockedAlertThresholdMs, checkIntervalMs, droppedEvents.summarizeReplays)
-
-  // Write stream records, then drop records, per micro-batch; both writes are idempotent per batch id.
-  // The txnAppId prefix is the query id from the checkpoint, read once the query has started.
-  @volatile private var txnAppIdPrefix: String = _
-  val sink = new CdcOutputSink(model, droppedEvents, () => {
-    if (txnAppIdPrefix == null) txnAppIdPrefix = CdcOutputSink.queryIdFromCheckpoint(spark, checkpointLocation)
-    txnAppIdPrefix
-  })
-  val writeBatch: (Dataset[SequencerOutput], Long) => Unit = (batch, batchId) => sink.writeBatch(batch, batchId)
-
-  // An explicit trigger is required: in processing-time mode, Spark 4.x's transformWithState
-  // always requests another (no-data) batch, so the default trigger would run empty batches
-  // back to back. With a fixed interval, idle batches run once per interval and drive the
-  // blocked-transaction timer.
-  val query = output.writeStream
-    .option("checkpointLocation", checkpointLocation)
-    .outputMode(OutputMode.Append())
-    .trigger(Trigger.ProcessingTime(triggerIntervalMs))
-    .foreachBatch(writeBatch)
-    .start()
+  val query = new StageOneStartup(model.controlTopic, settings.skipRequest, new KafkaControlTopicClient(kafkaBootstrapServers))
+    .run(() => checkTables(), () => startQuery())
 
   logger.info(s"Streaming query started. Writing to Delta Lake table: ${model.streamTable}" +
     (if (droppedEvents.enabled) s", dropped events to ${droppedEvents.tableName}" else " (dropped events: log only)"))
   logger.info("Waiting for data...")
-  query.awaitTermination()
+  QuerySupervisor.await(query, abendMonitor, model.name, () => spark.stop())
+
+  private def checkTables(): Unit = {
+    CdcOutputSink.requireTableSchema(spark, model.streamTable, Schemas.streamSchema(model), model.name)
+    CdcOutputSink.checkDroppedEventsTable(spark, droppedEvents)
+  }
+
+  private def startQuery(): StreamingQuery = {
+    // One parsed stream per entity, tagged with its table, plus the markers. Messages without
+    // xid/csn are not filtered here: the parser marks them RAW_DROP and the sequencer records them
+    // as dropped.
+    val entityEvents: Seq[Dataset[Row]] = model.entities.map { e =>
+      CdcJsonParsing.parseDataChangeEvents(readKafkaStream(spark, e.name), e.table)
+    }
+    val txMetadataEvents = CdcJsonParsing.parseTransactionMetadata(readKafkaStream(spark, ModelResolver.MetadataSourceKey))
+    // Operator requests are input like any other, so a rerun batch sees the same requests
+    val controlRequests = CdcJsonParsing.parseControlRequests(readKafkaStream(spark, ModelResolver.ControlSourceKey))
+    val allEvents = (entityEvents :+ txMetadataEvents :+ controlRequests).reduce(_ union _)
+
+    // Assemble transactions and emit them in commit order (single global sequencer). The output
+    // holds the emitted transactions and a record of every dropped input.
+    val output: Dataset[SequencerOutput] = TransactionOrderingProcessor.orderTransactions(
+      allEvents, model.trackedTables, blockedAlertThresholdMs, checkIntervalMs, droppedEvents.summarizeReplays,
+      model.name)
+
+    // Write stream records, then drop records, per micro-batch; both writes are idempotent per batch id.
+    // The txnAppId prefix is the query id from the checkpoint, read once the query has started.
+    @volatile var txnAppIdPrefix: String = null
+    val sink = new CdcOutputSink(model, droppedEvents, () => {
+      if (txnAppIdPrefix == null) txnAppIdPrefix = CdcOutputSink.queryIdFromCheckpoint(spark, checkpointLocation)
+      txnAppIdPrefix
+    }, abendMonitor.onStatus)
+    val writeBatch: (Dataset[SequencerOutput], Long) => Unit = (batch, batchId) => sink.writeBatch(batch, batchId)
+
+    // An explicit trigger is required: in processing-time mode, Spark 4.x's transformWithState
+    // always requests another (no-data) batch, so the default trigger would run empty batches
+    // back to back. With a fixed interval, idle batches run once per interval and drive the
+    // blocked-transaction timer.
+    output.writeStream
+      .option("checkpointLocation", checkpointLocation)
+      .outputMode(OutputMode.Append())
+      .trigger(Trigger.ProcessingTime(triggerIntervalMs))
+      .foreachBatch(writeBatch)
+      .start()
+  }
 
   private def readKafkaStream(spark: SparkSession, sourceKey: String): Dataset[Row] = {
     val (_, topic, options) = sources.find(_._1 == sourceKey).get

@@ -58,6 +58,30 @@ kafka-topics --bootstrap-server localhost:9092 --create \
   --topic dev.transaction_metadata_json --partitions 1 --replication-factor 1
 ```
 
+### Control topic
+
+Each job reads operator requests, such as skipping a blocked transaction, from its control topic
+(`job.kafka.control-topic`, required in every job config). GoldenGate doesn't use it. Create one
+per job, with **exactly one partition**; stage 1 checks this when it starts, and never creates the
+topic. Stage 2 doesn't connect to it:
+
+```sh
+kafka-topics --bootstrap-server localhost:9092 --create \
+  --topic dev.cdc_control.orders --partitions 1 --replication-factor 1
+```
+
+- **Access:** requests aren't signed, so anyone who can write to the topic can request a skip. Allow
+  only operators and the account that runs stage 1 to write to it. Anyone who can start stage 1 with
+  that account can request a skip too.
+- **Retention:** keep messages longer than a job may be down. Stage 1 fails with a data-loss error
+  if messages it hasn't read yet have expired (`kafka.fail-on-data-loss`).
+- **Starting position:** on a new checkpoint, stage 1 always reads the topic from `earliest`,
+  whatever `kafka.starting-offsets` is, so it can't miss a request published just before it starts.
+  `job.kafka.starting-offsets.control-commands` is rejected. Old requests are read again, but each
+  still has to pass every check, so one is rejected unless its transaction is blocked at that point.
+- **Renaming or recreating it:** Spark's saved offsets include the topic name, so start stage 1 on
+  a new checkpoint after either one.
+
 ### Go-live: first start with markers
 
 Use this when the data topics already hold history and the metadata topic is switched on for the
@@ -274,3 +298,32 @@ and each stage checks its table's schema before starting.
 
 Rollback: redeploy the previous release with its original checkpoints, which this migration
 leaves untouched. The added `dropped_events` columns are ignored by the old code.
+
+### Migrating to blocked-transaction recovery
+
+This release (OpenSpec change `blocked-transaction-recovery`) can stop stage 1 when a transaction
+blocks it, and lets an operator skip that transaction. See
+[docs/BLOCKED-TRANSACTIONS.md](../docs/BLOCKED-TRANSACTIONS.md). For a running deployment:
+
+- **Stage 1 checkpoint:** there is one more Kafka source, and the saved state changes, so stage 1
+  needs a new checkpoint. This release can't rescue a job that is already stuck on an old one.
+- **Job configs:** every job must set `job.kafka.control-topic`. Both stages refuse to start without it.
+- **`dropped_events`:** it needs the new column `operatorReason`. Stage 1 refuses to start without it.
+
+1. Create each job's [control topic](#control-topic), with one partition and limited write access.
+2. Set `job.kafka.control-topic` in every job config, and run
+   `scripts/cdc-model.sh check jobs/<job>.conf` on each one.
+3. Stop stage 1. Run `db/alter_dropped_events_add_operator_reason.sql`, with `{{CATALOG_SCHEMA}}`
+   replaced, or recreate `dropped_events` if you don't need its rows.
+4. Turn off automatic restarts for stage 1.
+5. Deploy the release, and start stage 1 on a new checkpoint. Choose its starting offsets as in
+   "Migrating an existing deployment". **Reading from `earliest` into tables that already hold data
+   writes it again, so empty them first.** On a development stack, stop both stages, then
+   `scripts/reset-pipeline.sh` empties the tables and deletes both checkpoints.
+6. Restart stage 2 with the updated job config. It can keep its checkpoint unless the stream table
+   was emptied or recreated.
+
+Rollback: stop both stages, and restore the previous release, job configs and tables to a matching
+point. Use an old stage 1 checkpoint only if it and the stream table are from the same point.
+Otherwise, empty the tables and rebuild them on new checkpoints. The previous release ignores
+`operatorReason` and the control topic.

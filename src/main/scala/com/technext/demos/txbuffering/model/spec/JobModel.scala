@@ -61,7 +61,8 @@ final case class JobModel(
     currentCheckpoint: String,
     rootBefore: String,
     transform: Option[String],
-    timestampFormat: String) {
+    timestampFormat: String,
+    controlTopic: String) {
 
   def root: EntityModel = entities.find(_.isRoot).get
 

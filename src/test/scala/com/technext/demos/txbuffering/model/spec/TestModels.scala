@@ -42,6 +42,7 @@ object TestModels {
 
   val SingleTable: String =
     """job.name = customers
+      |job.kafka.control-topic = "dev.cdc_control.customers"
       |job.model.entities = [
       |  { name = customers, role = root, table = CUSTOMERS, topic = "dev.appuser.customers.json"
       |    key = CUSTOMER_ID
@@ -57,6 +58,7 @@ object TestModels {
   /** Root key (REGION, ORDER_NO); shipments holds it as (SHIP_REGION, ORD_REF) and has no version. */
   val Compound: String =
     """job.name = regional
+      |job.kafka.control-topic = "dev.cdc_control.regional"
       |job.model.entities = [
       |  { name = orders, role = root, table = ORDERS, topic = "dev.appuser.orders.json"
       |    key = [REGION, ORDER_NO], version = VERSION

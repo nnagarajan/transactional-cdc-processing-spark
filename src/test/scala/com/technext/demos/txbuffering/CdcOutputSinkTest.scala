@@ -13,7 +13,7 @@ import org.junit.jupiter.api.{AfterAll, BeforeAll, BeforeEach, Test, TestInstanc
 import com.technext.demos.txbuffering.model.generic.{DataChangeEvent, DroppedEvent, KafkaSource}
 import com.technext.demos.txbuffering.model.generic.DroppedEvent.Reason
 import com.technext.demos.txbuffering.model.spec.{Ddl, JobModel, Schemas, TestModels}
-import com.technext.demos.txbuffering.processor.{EmittedTransaction, Fixtures, SequencerOutput}
+import com.technext.demos.txbuffering.processor.{EmittedTransaction, Fixtures, HeadStatus, SequencerOutput}
 
 /** The two-table micro-batch sink, against local Delta tables. */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
@@ -75,6 +75,10 @@ class CdcOutputSinkTest {
     KafkaSource("dev.appuser.orders.json", 0, 42L).applyTo(d)
     SequencerOutput.ofDropped(d)
   }
+
+  private def skipped(xid: String, csn: String, reason: String): SequencerOutput =
+    SequencerOutput.ofDropped(DroppedEvent.ofSkippedMarker(Fixtures.marker(xid, csn, orders = 1), Seq("ORDERS" -> 0),
+      Some(reason), "400", KafkaSource("markers", 0, 12L)))
 
   private def batch(rows: SequencerOutput*): Dataset[SequencerOutput] =
     spark.createDataset(rows)(Encoders.bean(classOf[SequencerOutput]))
@@ -141,6 +145,49 @@ class CdcOutputSinkTest {
 
     assertThat(count(Stream)).isEqualTo(1L)
     assertThat(spark.catalog.tableExists(Dropped)).isFalse
+  }
+
+  @Test
+  def skipWithRecordingDisabledWritesNothingUntilItIsEnabled(): Unit = {
+    val b = batch(order("c", "600"), skipped("x1", "500", "INC-42"))
+    // Recording stays off in two runs of the batch, as after an automatic restart
+    (1 to 2).foreach { _ =>
+      assertThatThrownBy(() => sink(enabled = false).writeBatch(b, 0L))
+        .hasMessageContaining("job.output.dropped-events.enabled = true")
+        .hasMessageContaining("Nothing was written")
+      assertThat(count(Stream)).isEqualTo(0L)
+      assertThat(spark.catalog.tableExists(Dropped)).isFalse
+    }
+
+    sink(enabled = true).writeBatch(b, 0L)
+
+    assertThat(count(Stream)).isEqualTo(1L)
+    assertThat(spark.table(Dropped).select("reason").collect().head.getString(0)).isEqualTo(Reason.SkippedByOperator)
+  }
+
+  @Test
+  def statusIsHandedOverAfterTheWritesAndNeverWritten(): Unit = {
+    val seen = scala.collection.mutable.Buffer[String]()
+    val s = new CdcOutputSink(model, DroppedEventsSettings(enabled = true, Dropped, summarizeReplays = false),
+      () => "query-1", (batchId, status) => seen += s"$batchId ${status.xid}:${status.csn} rows=${count(Stream)}+${count(Dropped)}")
+    val head = SequencerOutput.ofStatus(HeadStatus("x1", "500", Seq(("ORDERS", 0, 1)), 2L))
+
+    s.writeBatch(batch(order("a", "100"), drop("z", "50"), head), 0L)
+    s.writeBatch(batch(head), 1L)
+    s.writeBatch(batch(order("b", "200", orderId = 2)), 2L) // no step ran, so there is no status
+
+    assertThat(seen.toArray).containsExactly("0 x1:500 rows=1+1", "1 x1:500 rows=1+1")
+    assertThat(count(Stream)).isEqualTo(2L)
+    assertThat(count(Dropped)).isEqualTo(1L)
+  }
+
+  @Test
+  def statusIsNotHandedOverWhenAWriteFails(): Unit = {
+    var called = false
+    val s = new CdcOutputSink(model.copy(streamTable = "no_such_schema.orders"),
+      DroppedEventsSettings(enabled = false, Dropped, summarizeReplays = false), () => "q", (_, _) => called = true)
+    assertThatThrownBy(() => s.writeBatch(batch(order("a", "100"), SequencerOutput.ofStatus(HeadStatus.clear)), 0L))
+    assertThat(called).isFalse
   }
 
   @Test
@@ -214,8 +261,30 @@ class CdcOutputSinkTest {
   def droppedEventsTableWithoutTheNewColumnsIsRefused(): Unit = {
     spark.sql(s"CREATE TABLE $Dropped (xid STRING, reason STRING) USING DELTA")
     assertThatThrownBy(() => CdcOutputSink.checkDroppedEventsTable(spark, DroppedEventsSettings(enabled = true, Dropped, summarizeReplays = false)))
-      .hasMessageContaining("jobName, bufferedCounts")
-      .hasMessageContaining("db/alter_dropped_events_add_job.sql")
+      .hasMessageContaining("jobName, bufferedCounts, operatorReason")
+      .hasMessageContaining("db/alter_dropped_events_add_job.sql and db/alter_dropped_events_add_operator_reason.sql")
+  }
+
+  private def shippedDroppedEventsDdl: String =
+    new String(Files.readAllBytes(java.nio.file.Paths.get("db/create_dropped_events_table.deltalake.sql")))
+      .replace("dropped_events", Dropped).replaceAll("(?s)TBLPROPERTIES \\(.*?\\);", ";")
+
+  @Test
+  def droppedEventsTableIsAcceptedOnceTheMigrationScriptAddsOperatorReason(): Unit = {
+    val settings = DroppedEventsSettings(enabled = true, Dropped, summarizeReplays = false)
+    val previous = shippedDroppedEventsDdl.replaceAll(",\\s*-- Added with blocked[^\n]*\n\\s*operatorReason[^\n]*", "")
+    TestModels.runDdl(spark, previous, "default")
+    assertThat(spark.table(Dropped).schema.fieldNames.contains("operatorReason")).isFalse
+    assertThatThrownBy(() => CdcOutputSink.checkDroppedEventsTable(spark, settings))
+      .hasMessageContaining("lacks column(s) operatorReason.")
+      .hasMessageContaining("with db/alter_dropped_events_add_operator_reason.sql.")
+
+    val script = new String(Files.readAllBytes(java.nio.file.Paths.get("db/alter_dropped_events_add_operator_reason.sql")))
+    TestModels.runDdl(spark, script.replace("dropped_events", Dropped), "default")
+    CdcOutputSink.checkDroppedEventsTable(spark, settings)
+
+    sink(enabled = true).writeBatch(batch(skipped("x1", "500", "INC-42")), 0L)
+    assertThat(spark.table(Dropped).select("operatorReason").collect().head.getString(0)).isEqualTo("INC-42")
   }
 
   @Test

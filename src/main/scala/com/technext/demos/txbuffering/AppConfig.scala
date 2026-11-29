@@ -43,6 +43,24 @@ object AppConfig {
     layered(ConfigFactory.parseFile(f))
   }
 
+  /**
+   * The config [[loadJob]] returns, but as if the given system properties weren't set. A key that
+   * still has a value is set in the job config or shared defaults.
+   *
+   * Uses `defaultReferenceUnresolved`, because `defaultReference` includes system properties.
+   */
+  def loadJobWithoutProperties(keys: Seq[String]): Config = {
+    ConfigFactory.invalidateCaches()
+    val job = sys.props.get("config.file") match {
+      case Some(path) => ConfigFactory.parseFile(new File(path))
+      case None => ConfigFactory.parseResources(BundledJob)
+    }
+    keys.foldLeft(ConfigFactory.systemProperties())(_ withoutPath _)
+      .withFallback(job)
+      .withFallback(ConfigFactory.defaultReferenceUnresolved())
+      .resolve()
+  }
+
   private def layered(job: Config): Config =
     ConfigFactory.systemProperties()
       .withFallback(job)
