@@ -1,0 +1,16 @@
+[
+  {
+    "description": "KafkaV2[Subscribe[dev.appuser.orders.json]]",
+    "numInputRows": 5,
+    "startOffset": "{\"dev.appuser.orders.json\":{\"0\":1183}}",
+    "endOffset": "{\"dev.appuser.orders.json\":{\"0\":1188}}",
+    "latestOffset": "{\"dev.appuser.orders.json\":{\"0\":108742}}"
+  },
+  {
+    "description": "KafkaV2[Subscribe[dev.appuser.order_details.json]]",
+    "numInputRows": 0,
+    "startOffset": "{\"dev.appuser.order_details.json\":{\"0\":108374}}",
+    "endOffset": "{\"dev.appuser.order_details.json\":{\"0\":108374}}",
+    "latestOffset": "{\"dev.appuser.order_details.json\":{\"0\":108374}}"
+  }
+]

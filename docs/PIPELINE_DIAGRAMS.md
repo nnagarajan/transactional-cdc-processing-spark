@@ -36,17 +36,17 @@ flowchart TD
 
     %% Sequencer
     G --> SP["transformWithState<br/>TransactionOrderingProcessor<br/>processing-time mode"]
-    SP <--> RS[("RocksDB State<br/>buffers: xid:csn to TransactionState<br/>queue: seq to xid:csn<br/>cursor: Cursor")]
+    SP <--> RS[("RocksDB State<br/>transactions: xid:csn to TransactionSummary<br/>events: xid:csn#i to event<br/>positions: xid:csn, table, pos to i<br/>queue: seq to xid:csn<br/>skipped: xid:csn to time<br/>cursor: Cursor")]
 
     %% Per-batch input handling
     SP --> IN{Input row}
     IN -->|Marker| PART{"From partition 0?"}
     PART -->|No| FAIL[Fail the query<br/>metadata topic must<br/>have one partition]
-    PART -->|Yes| MREP{"Already emitted<br/>or already queued?"}
+    PART -->|Yes| MREP{"Skipped, already emitted<br/>or already queued?"}
     MREP -->|Yes| MDROP[Ignore marker]
     MREP -->|No| ENQ["Attach counts to buffer<br/>append xid:csn to queue<br/>in Kafka offset order"]
 
-    IN -->|Data event| DREP{"Transaction<br/>already emitted?"}
+    IN -->|Data event| DREP{"Transaction skipped<br/>or already emitted?"}
     DREP -->|Yes| DDROP[Drop event]
     DREP -->|No| DUP{"Same pos already<br/>buffered?"}
     DUP -->|Yes| DDROP2[Ignore duplicate]
@@ -56,8 +56,8 @@ flowchart TD
     ENQ --> WALK
     BUF --> WALK
     WALK{"Queue head complete?<br/>exact per-table counts"}
-    WALK -->|Yes| JOIN["OrderJoiner.joinTransaction<br/>group by ORDER_ID<br/>nested arrays with before images"]
-    JOIN --> REC["Remove from buffers and queue<br/>advance cursor"]
+    WALK -->|Yes| JOIN["Emit TRANSACTION row<br/>StreamShaper groups it by root key<br/>nested arrays with before images"]
+    JOIN --> REC["Remove from state and queue<br/>advance cursor"]
     REC --> WALK
     WALK -->|"No, or queue empty"| BLK["Track blocked time<br/>ERROR log once blocked longer than<br/>job.ordering.blocked-alert-threshold"]
 
@@ -97,15 +97,19 @@ flowchart TD
 | **Union + Filter** | Combine all 4 streams; drop rows without `xid`/`csn` |
 | **Global key** | All rows share the key `all`, so one sequencer sees every in-flight transaction. It runs as a single task |
 | **TransactionOrderingProcessor** | Spark `StatefulProcessor` adapter over `TransactionSequencer`, which holds the logic and is unit-tested without Spark |
-| **`buffers`** | `MapState`: `xid:csn` → `TransactionState` (events by table, deduplicated on `pos`, expected counts from the marker) |
+| **`transactions`** | `MapState`: `xid:csn` → `TransactionSummary` (marker and its Kafka source, expected and received counts per tracked table, event count) |
+| **`events`** | `MapState`: `xid:csn#i` → buffered event, with its Kafka source |
+| **`positions`** | `MapState`: `xid:csn\|TABLE\|pos` → `i`, for duplicate detection |
+| **`skipped`** | `MapState`: `xid:csn` → when an operator skipped it. Never removed |
 | **`queue`** | `MapState`: sequence number → `xid:csn`, in marker (Kafka offset) order, which is commit order |
 | **`cursor`** | `ValueState[Cursor]`: next sequence numbers, last emitted CSN and the xids emitted at it, blocked-since time, timer |
-| **Emission walk** | After each batch and on each timer, emit from the head of the queue while the head is complete. An incomplete head blocks everything behind it and is never skipped |
+| **Emission walk** | After each batch and on each timer, emit from the head of the queue while the head is complete. An incomplete head blocks everything behind it. It is skipped only if an operator requests it |
+| **Operator skip** | A request on the job's control topic skips a transaction only if it is the incomplete head and has been blocked for long enough. Otherwise the request is rejected. Emission then continues in order |
 | **Replay detection** | Events and markers whose CSN is below the last emitted CSN, or equal to it with an already-emitted xid, are dropped |
-| **OrderJoiner** | Denormalize a complete transaction into `OrderStream` records |
+| **StreamShaper** | Turns each emitted transaction into stream records, in `foreachBatch` |
 | **Trigger** | `Trigger.ProcessingTime(job.ordering.trigger-interval)`. In processing-time mode `transformWithState` would otherwise run empty batches back to back |
 | **Output** | `argus1.order_stream`, a UC managed Delta table. Commits go through the Unity Catalog server |
-| **Dropped events** | Every discarded input (replays, duplicates, unknown tables, purged buffers, unusable messages) goes to `argus1.dropped_events` with its reason. A `foreachBatch` writes orders first, then drops, both idempotent per batch id |
+| **Dropped events** | Every discarded input (replays, duplicates, unknown tables, purged buffers, unusable messages, skipped transactions and their late input) goes to `argus1.dropped_events` with its reason. A `foreachBatch` writes orders first, then drops, both idempotent per batch id |
 
 ### Out-of-Order Completion
 
@@ -132,7 +136,7 @@ sequenceDiagram
     S->>Q: remove seq 0 and 1, cursor = T2's CSN
 ```
 
-To inspect `buffers`, `queue` and `cursor` from a checkpoint, see
+To inspect the sequencer's state from a checkpoint, see
 [STATE-STORE-DEBUG.md](STATE-STORE-DEBUG.md).
 
 ---
@@ -367,7 +371,7 @@ flowchart TD
 
     subgraph G0["Ordering Guarantees"]
         O1[Emission in marker order<br/>= source commit order]
-        O2[Incomplete head blocks output,<br/>never skipped; alerted]
+        O2[Incomplete head blocks output;<br/>alerted, skipped only by an operator]
         O3[Replays of emitted transactions<br/>dropped, across restarts]
         O1 --> O2 --> O3
     end
@@ -395,7 +399,8 @@ flowchart TD
 ### What These Guarantees Cost
 
 - **Head-of-line blocking:** a transaction that never completes (lost event or marker) halts all
-  output until someone intervenes. It's logged as an error, never skipped.
+  output until someone intervenes. It's logged as an error, and skipped only if an operator
+  requests it. A skip leaves the whole transaction out of the stream table.
 - **No scale-out:** the sequencer runs as a single task on one global key.
 - **Orphan buffers until the cursor passes them:** data events whose marker never arrives stay
   buffered until a transaction with a higher CSN is emitted, then they're removed. They can't

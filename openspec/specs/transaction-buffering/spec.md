@@ -14,10 +14,10 @@ The system SHALL identify a source transaction by the pair of its `xid` and `csn
 - **THEN** each transaction is buffered separately, completes against its own marker's counts, and is emitted with its own `xid`
 
 ### Requirement: Completion against marker counts
-A transaction SHALL be complete only when its marker has been received and, for each of ORDERS, ORDER_DETAILS and ORDER_LINE_ITEMS, the number of distinct buffered data events equals the count the marker declares for that table.
+A transaction SHALL be complete only when its marker has been received and, for each table tracked by the job's model, the number of distinct buffered data events equals the count the marker declares for that table. A table SHALL match a marker's data collection by its unqualified table name. Counts the marker declares for tables the job does not track SHALL be ignored.
 
 #### Scenario: All declared events received
-- **WHEN** the marker declares 2 ORDERS, 2 ORDER_DETAILS and 2 ORDER_LINE_ITEMS events and exactly those 6 distinct events have been buffered
+- **WHEN** the orders job's marker declares 2 ORDERS, 2 ORDER_DETAILS and 2 ORDER_LINE_ITEMS events and exactly those 6 distinct events have been buffered
 - **THEN** the transaction is complete
 
 #### Scenario: Data events received but no marker
@@ -29,8 +29,16 @@ A transaction SHALL be complete only when its marker has been received and, for 
 - **THEN** the transaction is not complete
 
 #### Scenario: Marker declares no events for the tracked tables
-- **WHEN** a marker declares zero events for all three tracked tables
+- **WHEN** a marker declares zero events for every table the job tracks
 - **THEN** the transaction is complete immediately and produces no output records
+
+#### Scenario: Marker covers tables of another job
+- **WHEN** the orders job receives a marker declaring 1 ORDERS event and 3 CUSTOMERS events, and CUSTOMERS belongs to a different job
+- **THEN** the orders job's transaction is complete once its 1 ORDERS event has been buffered
+
+#### Scenario: Model with a single table
+- **WHEN** a job tracks only `APPUSER.CUSTOMERS` and the marker declares 2 CUSTOMERS events
+- **THEN** the transaction is complete once 2 distinct CUSTOMERS events have been buffered
 
 ### Requirement: Deletes are excluded at the source
 Delete operations SHALL be filtered out at the GoldenGate Extract, before the trail, so that neither the data topics nor the marker counts contain them and the two always agree. Deletes SHALL NOT be filtered at only one of the publishing replicats.

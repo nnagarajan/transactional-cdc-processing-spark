@@ -60,6 +60,33 @@ object CdcJsonParsing {
         when(ids, lit(null).cast("string")).otherwise(col("json")).as("raw_value"))
   }
 
+  /**
+   * Reads the job's control topic, in the same columns as the other topics. Each message is passed
+   * on whole in `raw_value`, and [[processor.SkipRequest]] parses it.
+   */
+  def parseControlRequests(rawStream: Dataset[Row]): Dataset[Row] =
+    rawStream.select(
+      lit(null).cast("string").as("xid"),
+      lit(null).cast("string").as("csn"),
+      lit(null).cast("string").as("table"),
+      lit(null).cast("string").as("op_type"),
+      lit(null).cast("string").as("op_ts"),
+      lit(null).cast("string").as("current_ts"),
+      lit(null).cast("string").as("pos"),
+      lit(null).cast("map<string,string>").as("before"),
+      lit(null).cast("map<string,string>").as("after"),
+      lit(processor.CdcRows.ControlEventType).as("event_type"),
+      lit(null).cast("int").as("expected_count"),
+      lit(null).cast("array<struct<data_collection:string,event_count:int>>").as("data_collections"),
+      lit(null).cast("int").as("marker_partition"),
+      lit(null).cast("long").as("marker_offset"),
+      lit(null).cast("int").as("marker_index"),
+      col("topic").as("source_topic"),
+      col("partition").as("source_partition"),
+      col("offset").as("source_offset"),
+      lit(null).cast("string").as("drop_reason"),
+      col("value").cast("string").as("raw_value"))
+
   private val MarkerArraySchema =
     "array<struct<xid:string,csn:string,tx_ts:string,event_count:int," +
       "data_collections:array<struct<data_collection:string,event_count:int>>>>"
