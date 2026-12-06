@@ -8,7 +8,8 @@ import org.junit.jupiter.api.{AfterAll, BeforeAll, Test, TestInstance}
 
 import scala.jdk.CollectionConverters._
 
-import com.technext.demos.txbuffering.processor.{CdcRows, DataInput, MarkerInput}
+import com.technext.demos.txbuffering.model.generic.KafkaSource
+import com.technext.demos.txbuffering.processor.{CdcRows, ControlInput, DataInput, MarkerInput}
 
 /**
  * Parsing of the transaction metadata topic, using messages in the exact shapes produced by
@@ -187,5 +188,47 @@ class CdcJsonParsingTest {
     assertThat(drops.head.getAs[String]("drop_reason")).isEqualTo("MISSING_IDS")
     assertThat(drops.head.getAs[Int]("marker_index")).isEqualTo(1)
     assertThat(drops.head.getAs[String]("raw_value")).contains("2026-11-07 21:24:37")
+  }
+
+  // ---- control topic ----
+
+  private def parseControl(messages: (String, Long)*): org.apache.spark.sql.DataFrame = {
+    val session = spark
+    import session.implicits._
+    val raw = messages.map { case (json, offset) =>
+      (Option(json).map(_.getBytes("UTF-8")).orNull, "dev.cdc_control.orders", 0, offset) }
+      .toDF("value", "topic", "partition", "offset")
+    CdcJsonParsing.parseControlRequests(raw)
+  }
+
+  @Test
+  def controlMessagesAreReadWholeWithTheirSource(): Unit = {
+    val inputs = parseControl("""{"job":"orders"}""" -> 4L, "not json" -> 5L, (null: String) -> 6L)
+      .collect().toSeq.map(CdcRows.toSequencerInput)
+    assertThat(inputs.asJava).containsExactly(
+      ControlInput("""{"job":"orders"}""", KafkaSource("dev.cdc_control.orders", 0, 4L)),
+      ControlInput("not json", KafkaSource("dev.cdc_control.orders", 0, 5L)),
+      ControlInput(null, KafkaSource("dev.cdc_control.orders", 0, 6L)))
+  }
+
+  @Test
+  def controlRowsHaveTheColumnsOfTheOtherTopics(): Unit = {
+    val session = spark
+    import session.implicits._
+    val raw = Seq(("{}".getBytes("UTF-8"), "t", 0, 0L)).toDF("value", "topic", "partition", "offset")
+    def columns(df: org.apache.spark.sql.Dataset[Row]): Seq[(String, String)] =
+      df.schema.fields.toSeq.map(f => f.name -> f.dataType.catalogString)
+    val control = columns(parseControl("{}" -> 0L))
+    assertThat(control.asJava).isEqualTo(columns(CdcJsonParsing.parseDataChangeEvents(raw, "ORDERS")).asJava)
+    assertThat(control.asJava).isEqualTo(columns(CdcJsonParsing.parseTransactionMetadata(raw)).asJava)
+  }
+
+  @Test
+  def eventsOfATableNamedControlAreStillDataEvents(): Unit = {
+    val session = spark
+    import session.implicits._
+    val raw = Seq((lineItemEvent.getBytes("UTF-8"), "t", 0, 0L)).toDF("value", "topic", "partition", "offset")
+    val row = CdcJsonParsing.parseDataChangeEvents(raw, "CONTROL").collect().head
+    assertThat(CdcRows.toSequencerInput(row)).isInstanceOf(classOf[DataInput])
   }
 }

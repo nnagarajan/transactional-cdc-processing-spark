@@ -11,7 +11,7 @@ Both systems solve the same problem: rebuild whole source transactions from per-
 They differ in how they finish a transaction:
 
 - **Stripe** keys by transaction id. Each transaction completes on its own and can time out. Output is fresh, but it can be incomplete and is not in commit order.
-- **This pipeline** has one global queue in commit order and never skips a transaction. Output is complete and ordered, but one incomplete transaction stalls everything after it.
+- **This pipeline** has one global queue in commit order and never skips a transaction on its own. Output is complete and ordered, except for any transaction an operator skips, but one incomplete transaction stalls everything after it.
 
 ## Where the designs match
 
@@ -37,7 +37,7 @@ This pipeline uses one global key and a queue in marker (commit) order. Output i
 
 Stripe uses a global window with a custom `TransactionBoundaryTrigger`. It fires when the counts match, or when an event-time timer expires. A timed-out transaction is emitted incomplete or sent to a side output. The slides return several times to the trade-off "Freshness vs Correctness" and admit that incomplete aggregates still happen.
 
-This pipeline never skips. An incomplete head blocks output and is alerted on after `job.ordering.blocked-alert-threshold`. That is stricter than Stripe's approach.
+This pipeline gives up on a transaction only when an operator asks it to. Until then, an incomplete head blocks output and is alerted on after `job.ordering.blocked-alert-threshold`. A skipped transaction is never emitted partially: all its received input goes to `dropped_events`. That is stricter than Stripe's approach.
 
 ### 3. Time and completeness signals
 
@@ -83,7 +83,7 @@ This pipeline follows an established, production-proven pattern. The main design
 | Choice | Freshness | Completeness | Commit order | Failure mode |
 |---|---|---|---|---|
 | Per-transaction key with timeout (Stripe) | High | Can be incomplete | Not guaranteed | Silent partial aggregates |
-| One global ordered queue, never skip (this pipeline) | Lower | Complete | Guaranteed | Visible stall plus alert |
+| One global ordered queue, skipped only by an operator (this pipeline) | Lower | Complete | Guaranteed | Visible stall plus alert |
 
 For current-state and history tables, where commit order matters, the global ordered queue is the right fit. If more liveness is needed later, the way forward is partitioning by root key (per-key markers, or a control/payload split), not a timeout that emits partial transactions.
 

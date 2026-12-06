@@ -1,0 +1,9 @@
+[
+  {
+    "description": "KafkaV2[Subscribe[dev.appuser.orders.json]]",
+    "numInputRows": 5,
+    "startOffset": "{\"dev.appuser.orders.json\":{\"0\":1183}}",
+    "endOffset": "{\"dev.appuser.orders.json\":{\"0\":1188}}",
+    "latestOffset": "{\"dev.appuser.orders.json\":{\"0\":108742}}"
+  }
+]

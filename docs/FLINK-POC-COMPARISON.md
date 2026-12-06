@@ -41,7 +41,7 @@ This pipeline removes duplicate data events by `pos` (`TransactionState.addEvent
 
 In the PoC, a transaction that never completes stops the watermark without any signal; there is no timer or alert.
 
-This pipeline also never skips an incomplete transaction, but it keeps a processing-time timer while transactions are queued and logs an error once the head has blocked emission for longer than `job.ordering.blocked-alert-threshold`.
+This pipeline doesn't skip an incomplete transaction unless an operator requests it, and it keeps a processing-time timer while transactions are queued and logs an error once the head has blocked emission for longer than `job.ordering.blocked-alert-threshold`.
 
 ### 4. Intermediate versions
 

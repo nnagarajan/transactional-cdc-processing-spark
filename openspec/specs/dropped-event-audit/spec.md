@@ -26,15 +26,15 @@ When enabled, each input the pipeline discards SHALL produce a row in the droppe
 - **THEN** one row is written with reason `DUPLICATE_EVENT`
 
 #### Scenario: Event for an untracked table
-- **WHEN** a data event names a table other than ORDERS, ORDER_DETAILS or ORDER_LINE_ITEMS
+- **WHEN** a data event names a table that the job's model does not track
 - **THEN** one row is written with reason `UNKNOWN_TABLE` and that table name
 
 ### Requirement: Purged buffers are recorded as one summary row each
-When a buffered transaction without a marker is removed because the cursor passed its CSN, the system SHALL write one row for that transaction, with item kind `PURGED_BUFFER`, reason `NO_MARKER_BELOW_CURSOR`, and the number of buffered events per table. It SHALL NOT write a row per buffered event.
+When a buffered transaction without a marker is removed because the cursor passed its CSN, the system SHALL write one row for that transaction, with item kind `PURGED_BUFFER`, reason `NO_MARKER_BELOW_CURSOR`, and the number of buffered events for each tracked table. It SHALL NOT write a row per buffered event.
 
 #### Scenario: Orphan buffer purged
 - **WHEN** an unmarked buffer for h:100 holding 1 order, 1 detail and 3 line-item events is removed after a transaction at CSN 200 is emitted
-- **THEN** one row is written for h:100 with buffered counts 1, 1 and 3 and last emitted CSN `200`
+- **THEN** one row is written for h:100 with buffered counts ORDERS 1, ORDER_DETAILS 1 and ORDER_LINE_ITEMS 3, and last emitted CSN `200`
 
 ### Requirement: Unusable Kafka messages are recorded
 A Kafka message that is not valid JSON SHALL produce a row with item kind `RAW_MESSAGE`, reason `UNPARSEABLE`, its topic, partition and offset, and its raw payload. A parsed record with no xid or no csn SHALL produce a row with reason `MISSING_IDS`. Neither SHALL reach transaction assembly.
@@ -81,3 +81,10 @@ With recording disabled, the system SHALL write nothing to the dropped-events ta
 #### Scenario: Disabled
 - **WHEN** recording is disabled and the dropped-events table does not exist
 - **THEN** the pipeline starts, emits to `order_stream`, and logs drops as before
+
+### Requirement: Dropped rows identify their job
+Every dropped-events row SHALL carry the name of the job that wrote it, so several jobs can share one dropped-events table.
+
+#### Scenario: Two jobs sharing the table
+- **WHEN** jobs `orders` and `customers` both record drops in `argus1.dropped_events`
+- **THEN** each row's job name tells which job dropped the item

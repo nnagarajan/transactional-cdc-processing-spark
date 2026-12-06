@@ -9,10 +9,12 @@ import org.apache.spark.sql.{Dataset, Encoder, Encoders, Row, SparkSession}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.connector.read.streaming.Offset
 import org.apache.spark.sql.streaming.{StreamingQuery, Trigger}
+import org.apache.logging.log4j.Level
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.{AfterAll, BeforeAll, BeforeEach, Test, TestInstance}
 
-import com.technext.demos.txbuffering.model.order.OrderStream
+import com.technext.demos.txbuffering.LogCapture
+
 
 /** Same column layout as the unioned CDC stream built by TransactionalCdcProcessingApp. */
 case class TestDataCollection(data_collection: String, event_count: Int)
@@ -31,13 +33,22 @@ case class TestCdcRow(
     expected_count: Option[Int],
     data_collections: Seq[TestDataCollection],
     marker_partition: Option[Int],
-    marker_offset: Option[Long])
+    marker_offset: Option[Long],
+    marker_index: Option[Int] = None,
+    source_topic: String = null,
+    source_partition: Option[Int] = None,
+    source_offset: Option[Long] = None,
+    raw_value: String = null)
 
 /** Output collected per micro-batch, in batch order: (batchId, xid:csn of each emitted row). */
 object CollectedBatches {
   val batches = new ConcurrentLinkedQueue[(Long, Seq[String])]()
-  /** Each emitted order record: (xid:csn, number of line items it holds). */
+  /** Each emitted transaction: (xid:csn, number of line-item events it holds). */
   val lineItemCounts = new ConcurrentLinkedQueue[(String, Int)]()
+  /** Each drop record: reason/kind/xid:csn/table/pos/topic/partition/offset. */
+  val dropped = new ConcurrentLinkedQueue[String]()
+  /** Where each emitted event was read from: xid:csn/pos/topic/partition/offset. */
+  val eventSources = new ConcurrentLinkedQueue[String]()
 }
 
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
@@ -64,6 +75,8 @@ class TransactionOrderingProcessorIntegrationTest {
   def reset(): Unit = {
     CollectedBatches.batches.clear()
     CollectedBatches.lineItemCounts.clear()
+    CollectedBatches.dropped.clear()
+    CollectedBatches.eventSources.clear()
   }
 
   // ---- row builders ----
@@ -81,6 +94,14 @@ class TransactionOrderingProcessorIntegrationTest {
       null, Map("LINE_ITEM_ID" -> lineItemId.toString, "ORDER_ID" -> orderId.toString, "VERSION" -> "1"),
       "ORDER_LINE_ITEMS", None, null, None, None)
 
+  private def skipRow(xid: String, csn: String, at: Long): TestCdcRow =
+    TestCdcRow(null, null, null, null, null, null, null, null, null, CdcRows.ControlEventType, None, null, None, None,
+      source_topic = "control", source_partition = Some(0), source_offset = Some(at),
+      raw_value = SkipRequest("orders", xid, csn, Some("INC-42"), 0L).toJson)
+
+  private def readFrom(row: TestCdcRow, topic: String, at: Long): TestCdcRow =
+    row.copy(source_topic = topic, source_partition = Some(0), source_offset = Some(at))
+
   // ---- query plumbing ----
 
   private def newStream(): MemoryStream[TestCdcRow] = {
@@ -90,15 +111,39 @@ class TransactionOrderingProcessorIntegrationTest {
   }
 
   private def start(input: MemoryStream[TestCdcRow], checkpoint: String): StreamingQuery = {
-    val ordered = TransactionOrderingProcessor.ordersOf(
-      TransactionOrderingProcessor.orderTransactions(input.toDF(), 10 * 60 * 1000L, 60 * 1000L))
-    val collect: (Dataset[OrderStream], Long) => Unit = (ds, batchId) => {
+    val ordered = TransactionOrderingProcessor.orderTransactions(input.toDF(),
+      com.technext.demos.txbuffering.model.spec.TestModels.ordersModel.trackedTables, 10 * 60 * 1000L, 60 * 1000L)
+      .filter(org.apache.spark.sql.functions.col("kind") === SequencerOutput.TransactionKind)
+      .select("transaction.*").as(Encoders.bean(classOf[EmittedTransaction]))
+    val collect: (Dataset[EmittedTransaction], Long) => Unit = (ds, batchId) => {
       val orders = ds.collect().toSeq
       val keys = orders.map(o => s"${o.xid}:${o.csn}")
-      orders.foreach(o => CollectedBatches.lineItemCounts.add((s"${o.xid}:${o.csn}", o.lineItems.size)))
+      orders.foreach(o => CollectedBatches.lineItemCounts.add((s"${o.xid}:${o.csn}",
+        o.events.asScala.count(_.tableName == "ORDER_LINE_ITEMS"))))
       if (keys.nonEmpty) CollectedBatches.batches.add((batchId, keys))
     }
     ordered.writeStream
+      .option("checkpointLocation", checkpoint)
+      .foreachBatch(collect)
+      .trigger(Trigger.ProcessingTime(100L))
+      .start()
+  }
+
+  /** Like [[start]], for job orders, collecting drop records and the Kafka sources of emitted events. */
+  private def startWithDrops(input: MemoryStream[TestCdcRow], checkpoint: String): StreamingQuery = {
+    val output = TransactionOrderingProcessor.orderTransactions(input.toDF(),
+      com.technext.demos.txbuffering.model.spec.TestModels.ordersModel.trackedTables, 10 * 60 * 1000L, 60 * 1000L,
+      jobName = "orders")
+    val collect: (Dataset[SequencerOutput], Long) => Unit = (ds, _) => {
+      ds.persist()
+      TransactionOrderingProcessor.droppedOf(ds).collect().foreach(d => CollectedBatches.dropped.add(
+        s"${d.reason}/${d.itemKind}/${d.xid}:${d.csn}/${d.tableName}/${d.pos}/${d.kafkaTopic}/${d.kafkaPartition}/${d.kafkaOffset}"))
+      TransactionOrderingProcessor.transactionsOf(ds).as(Encoders.bean(classOf[EmittedTransaction])).collect()
+        .foreach(t => t.events.asScala.foreach(e => CollectedBatches.eventSources.add(
+          s"${t.xid}:${t.csn}/${e.pos}/${e.kafkaTopic}/${e.kafkaPartition}/${e.kafkaOffset}")))
+      ds.unpersist()
+    }
+    output.writeStream
       .option("checkpointLocation", checkpoint)
       .foreachBatch(collect)
       .trigger(Trigger.ProcessingTime(100L))
@@ -156,6 +201,25 @@ class TransactionOrderingProcessorIntegrationTest {
       val batches = CollectedBatches.batches.asScala.toSeq.sortBy(_._1)
       assertThat(batches.last._2.asJava).containsExactly("t3:300")
     } finally query.stop()
+  }
+
+  @Test
+  def emissionsAreLoggedInOrderIncludingTransactionsWithNoEvents(): Unit = LogCapture.at(Level.INFO) { log =>
+    val input = newStream()
+    val query = start(input, newCheckpoint())
+    try {
+      // B and C are complete behind A; D has no events for this job
+      awaitProcessed(query, input.addData(markerRow("A", "500", 1), markerRow("B", "600", 1), markerRow("C", "700", 1),
+        markerRow("D", "800", 0), lineItemRow("B", "600", "p2", 2, 2), lineItemRow("C", "700", "p3", 3, 3)))
+      assertThat(log.infos("Emitting transaction").isEmpty).isTrue
+      assertThat(log.infos(" is complete").size).isEqualTo(3)
+
+      awaitProcessed(query, input.addData(lineItemRow("A", "500", "p1", 1, 1)))
+    } finally query.stop()
+    def emitting(key: String, items: Int) =
+      s"Emitting transaction $key. Progress: ORDERS: 0/0, ORDER_DETAILS: 0/0, ORDER_LINE_ITEMS: $items/$items"
+    assertThat(log.infos("Emitting transaction").toArray).containsExactly(
+      emitting("A:500", 1), emitting("B:600", 1), emitting("C:700", 1), emitting("D:800", 0))
   }
 
   @Test
@@ -218,6 +282,56 @@ class TransactionOrderingProcessorIntegrationTest {
       assertThat(emittedInOrder.asJava).containsExactly("t5:500")
       assertThat(CollectedBatches.lineItemCounts.asScala.toSeq.asJava).containsExactly(("t5:500", 6))
     } finally q2.stop()
+  }
+
+  @Test
+  def kafkaSourcesSurviveARestart(): Unit = {
+    val input = newStream()
+    val checkpoint = newCheckpoint()
+    val q1 = startWithDrops(input, checkpoint)
+    try awaitProcessed(q1, input.addData(markerRow("t1", "100", 2), readFrom(lineItemRow("t1", "100", "p1", 1, 1), "items", 371L)))
+    finally q1.stop()
+
+    val q2 = startWithDrops(input, checkpoint)
+    try awaitProcessed(q2, input.addData(readFrom(lineItemRow("t1", "100", "p2", 2, 1), "items", 372L)))
+    finally q2.stop()
+    assertThat(CollectedBatches.eventSources.asScala.toSeq.asJava)
+      .containsExactly("t1:100/p1/items/0/371", "t1:100/p2/items/0/372")
+  }
+
+  @Test
+  def skipAndItsRecordSurviveRestarts(): Unit = {
+    val input = newStream()
+    val checkpoint = newCheckpoint()
+    // A marker's Kafka offset is its marker_offset, which also orders the queue
+    val t1Marker = readFrom(markerRow("t1", "100", 2), "markers", 0L)
+    val q1 = startWithDrops(input, checkpoint)
+    try awaitProcessed(q1, input.addData(
+      t1Marker, readFrom(lineItemRow("t1", "100", "p1", 1, 1), "items", 371L),
+      markerRow("t2", "200", 1), lineItemRow("t2", "200", "p20", 20, 2)))
+    finally q1.stop()
+    assertThat(CollectedBatches.eventSources.asScala.toSeq.asJava).isEmpty()
+
+    // t1 was buffered before the restart; its audit rows still hold where it was read from
+    val q2 = startWithDrops(input, checkpoint)
+    try awaitProcessed(q2, input.addData(skipRow("t1", "100", 0L)))
+    finally q2.stop()
+    assertThat(CollectedBatches.dropped.asScala.toSeq.asJava).containsExactly(
+      s"SKIPPED_BY_OPERATOR/MARKER/t1:100/null/null/markers/0/${t1Marker.marker_offset.get}",
+      "SKIPPED_BY_OPERATOR/DATA_EVENT/t1:100/ORDER_LINE_ITEMS/p1/items/0/371")
+    assertThat(CollectedBatches.eventSources.asScala.map(_.takeWhile(_ != '/')).toSeq.asJava).containsExactly("t2:200")
+
+    // The record of the skip is read back: t1's input is late, not a replay, and t1 isn't queued again
+    CollectedBatches.dropped.clear()
+    val q3 = startWithDrops(input, checkpoint)
+    try {
+      awaitProcessed(q3, input.addData(markerRow("t1", "100", 2), readFrom(lineItemRow("t1", "100", "p2", 2, 1), "items", 400L)))
+      awaitProcessed(q3, input.addData(markerRow("t3", "300", 1), lineItemRow("t3", "300", "p30", 30, 3)))
+    } finally q3.stop()
+    assertThat(CollectedBatches.dropped.asScala.map(_.split('/').take(3).mkString("/")).toSeq.sorted.asJava).containsExactly(
+      "LATE_FOR_SKIPPED_TRANSACTION/DATA_EVENT/t1:100", "LATE_FOR_SKIPPED_TRANSACTION/MARKER/t1:100")
+    assertThat(CollectedBatches.eventSources.asScala.map(_.takeWhile(_ != '/')).toSeq.asJava)
+      .containsExactly("t2:200", "t3:300")
   }
 
   private def rootMessage(t: Throwable): String = {

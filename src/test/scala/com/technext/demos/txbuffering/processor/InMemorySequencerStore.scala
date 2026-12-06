@@ -20,6 +20,7 @@ class InMemorySequencerStore extends SequencerStore {
   val events: mutable.Map[String, DataChangeEvent] = mutable.Map()
   val positions: mutable.Map[String, Long] = mutable.Map()
   val queue: mutable.Map[Long, String] = mutable.Map()
+  val skipped: mutable.Map[String, Long] = mutable.Map()
   private var cursor: Cursor = new Cursor()
 
   private val ops: mutable.Map[String, Long] = mutable.Map().withDefaultValue(0L)
@@ -32,7 +33,7 @@ class InMemorySequencerStore extends SequencerStore {
 
   /** Total writes and removals across all state, including the queue and the cursor. */
   def writes: Long = Seq("putSummary", "removeSummary", "putEvent", "removeEvent", "putPosition",
-    "removePosition", "queuePut", "queueRemove", "putCursor").map(ops).sum
+    "removePosition", "queuePut", "queueRemove", "putSkipped", "putCursor").map(ops).sum
 
   def resetCounts(): Unit = ops.clear()
 
@@ -67,6 +68,9 @@ class InMemorySequencerStore extends SequencerStore {
   override def queueGet(seq: Long): Option[String] = { tick("queueGet"); queue.get(seq) }
   override def queuePut(seq: Long, txKey: String): Unit = { tick("queuePut"); queue(seq) = txKey }
   override def queueRemove(seq: Long): Unit = { tick("queueRemove"); queue.remove(seq) }
+
+  override def isSkipped(txKey: String): Boolean = { tick("isSkipped"); skipped.contains(txKey) }
+  override def putSkipped(txKey: String, skippedAtMs: Long): Unit = { tick("putSkipped"); skipped(txKey) = skippedAtMs }
 
   override def getCursor: Cursor = { tick("getCursor"); copy(cursor) }
   override def putCursor(c: Cursor): Unit = { tick("putCursor"); cursor = copy(c) }

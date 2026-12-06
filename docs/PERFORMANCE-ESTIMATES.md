@@ -44,10 +44,10 @@ Adding executors won't raise that ceiling. All rows share one grouping key, so `
 
 Buffering costs time linear in a transaction's size. Each event is stored as its own state entry, next to a small per-transaction summary. For every accepted event, `TransactionSequencer` does:
 
-- 2 small reads: the summary, and a `(table, pos)` lookup for duplicates
+- 3 small reads: the summary, a `(table, pos)` lookup for duplicates, and a lookup of whether an operator skipped the transaction
 - 3 writes: the event, its position entry, and the summary
 
-On emission, each event is read once and its two entries are removed. Completeness, duplicate and blocked-progress checks read no events. A transaction of n events therefore costs about 5n small state writes, and `TransactionSequencerTest` asserts exactly that for 5 and 55,000 events.
+On emission, each event is read once and its two entries are removed. Completeness, duplicate and blocked-progress checks read no events. A transaction of n events therefore costs about 5n small state writes, and `TransactionSequencerTest` asserts exactly that for 5 and 55,000 events. Skipping a transaction costs about as much as emitting it: each buffered event is read and removed once.
 
 Before this layout, each event rewrote the whole buffered transaction (about n²/2 event writes). The comparison below assumes one old event rewrite is about 6.7 µs (550 events in about a second), and the new cost is about 1.5 of those units per event.
 
