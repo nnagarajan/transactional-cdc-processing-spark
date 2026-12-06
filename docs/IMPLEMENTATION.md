@@ -132,6 +132,7 @@ The sequencer runs as a single task, so extra executors don't speed up transacti
 
 | Key | Default | Purpose |
 |---|---|---|
+| `spark.log-level` | `WARN` (`INFO` in `jobs/orders.conf`) | Log level of both stages, for this application and Spark, set in the job config or with `-Dspark.log-level`. `INFO` shows each transaction's progress. It doesn't set the level of a cluster's executors, which use their own Log4j configuration |
 | `job.output.delta-table-name` | `argus1.order_stream` | Output table, resolved against the default catalog `mymanaged` |
 | `job.output.checkpoint-location` | `/tmp/spark-checkpoints-ordered` | Kafka offsets and sequencer state |
 | `job.ordering.blocked-alert-threshold` | `10 minutes` | Log an error once the head transaction has been blocked this long |
@@ -387,6 +388,80 @@ Key things to watch:
 - State store size and number of buffered transactions
 - Kafka consumer lag
 - Checkpoint and batch duration
+
+### Following a Transaction in the Logs
+
+Set `spark.log-level = "INFO"` in the job config, as `jobs/orders.conf` does, and restart the
+stage. Both stages then log the progress of every transaction as `xid:csn`.
+
+**Stage 1**, for a transaction whose marker arrives first:
+
+```
+Transaction A:500 arrived (marker). Expecting ORDERS: 1, ORDER_DETAILS: 0, ORDER_LINE_ITEMS: 3
+Buffered ORDERS pos=101 for A:500: 1 event(s) buffered, 3 remaining (ORDER_LINE_ITEMS: 3)
+Buffered ORDER_LINE_ITEMS pos=102 for A:500: 2 event(s) buffered, 2 remaining (ORDER_LINE_ITEMS: 2)
+Waiting on A:500: 1 remaining (ORDER_LINE_ITEMS: 1); 4 transaction(s) queued behind it
+Transaction A:500 is complete: 4 event(s). Progress: ORDERS: 1/1, ORDER_DETAILS: 0/0, ORDER_LINE_ITEMS: 3/3
+Emitting transaction A:500. Progress: ORDERS: 0/0, ORDER_DETAILS: 0/0, ORDER_LINE_ITEMS: 1/1
+Processed batch 12: 2 transaction(s), 3 event(s), CSN 900 to 1000; 1 drop record(s)
+```
+
+When events arrive before the marker, what remains is unknown until it arrives:
+
+```
+Transaction A:500 arrived (event); its marker hasn't arrived yet
+Buffered ORDERS pos=101 for A:500: 1 event(s) buffered, remaining unknown until its marker arrives
+Marker arrived for A:500: 2 event(s) buffered, 3 remaining (ORDER_LINE_ITEMS: 3)
+```
+
+These lines are examples from different transactions and batches, so their counts don't add up.
+
+- **Complete** means that the transaction has all its events. **Emitting** means that its turn has
+  come too: a complete transaction waits until every earlier one has been emitted.
+- **Waiting on** is logged after each step that leaves an incomplete transaction at the head of the
+  queue, including timer steps (`job.ordering.check-interval`).
+- **`excess`**, as in `0 remaining; excess ORDERS: 1`, means that a table has more events than the
+  marker declares. The transaction can't complete.
+- **Processed batch** is logged only after the batch's writes succeed. The other lines are logged
+  before that, so a task retry or batch rerun can repeat them. It says "Processed", not "Wrote",
+  because Delta ignores the writes of a batch that was already committed. The tables are the record
+  of what was written.
+- Jobs share the metadata topic, so each job also logs other jobs' transactions, with zero counts.
+
+**Stage 2** logs each transaction of a batch before and after the merge:
+
+```
+Batch 7: transaction A:500 arrived (2 row(s))
+Batch 7: transaction A:500 merged into argus1.orders_current (2 row(s))
+Batch 7: merged 4 row(s) from 3 transaction(s) into argus1.orders_current
+```
+
+Stage 2 has no buffer, so nothing remains to be accumulated. A transaction's rows can be split
+across batches, and each batch logs only its own rows. Each batch lists at most 10,000 transactions,
+those with the lowest CSNs, and says when its list is incomplete. Every row is still merged.
+
+**Where the lines appear.** With a `local[...]` master, everything is on the console. On a cluster,
+stage 1's `Processed batch` lines and all of stage 2's lines are in the driver's log. Stage 1's other
+progress lines are in the log of the executor that runs the sequencer (the Executors tab of the Spark UI
+links to it). `spark.log-level` doesn't set the executors' level: their own Log4j configuration does,
+and Spark's default is INFO.
+
+**Filtering out Spark's messages.** `spark.log-level` applies to Spark too. With Spark's default log
+format, which shows the class name, this keeps only the progress lines:
+
+```bash
+spark-submit ... 2>&1 | grep --line-buffered -E \
+  'Transaction(Sequencer|OrderingProcessor): (Transaction |Buffered |Marker arrived|Waiting on|Emitting )|CdcOutputSink: Processed batch|MergeProgressLogger: '
+```
+
+This also hides most warnings and errors, so keep the full log as well.
+
+**How much is logged.** Stage 1 logs about three lines per transaction, **one per buffered event**,
+and one per step that leaves an incomplete transaction at the head. A million-event transaction
+writes a million lines, all from the single sequencer task, so slow log output slows the pipeline.
+For bulk loads, performance tests and catching up on a backlog, set `spark.log-level` to `WARN` in
+the job config, or use `-Dspark.log-level=WARN`. On a cluster, also set the executors' Log4j
+configuration to `WARN`. If logs are kept in files, rotate them. Progress lines never contain row values.
 
 ## Troubleshooting
 

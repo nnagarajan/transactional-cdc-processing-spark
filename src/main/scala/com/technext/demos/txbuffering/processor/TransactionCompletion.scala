@@ -14,6 +14,28 @@ import org.apache.logging.log4j.scala.Logger
 import com.technext.demos.txbuffering.model.generic.TransactionMetadata
 
 /**
+ * The events a transaction still needs (`missing`) and those above its marker's counts (`excess`),
+ * per table, leaving out tables with none. A table's excess never lowers the total of the others.
+ */
+final case class Remaining(missing: Seq[(String, Int)], excess: Seq[(String, Int)]) {
+  def total: Int = missing.map(_._2).sum
+
+  /** For example `3 remaining (ORDERS: 1, ORDER_LINE_ITEMS: 2); excess ORDER_DETAILS: 1`. */
+  override def toString: String = {
+    def list(counts: Seq[(String, Int)]): String = counts.map { case (t, n) => s"$t: $n" }.mkString(", ")
+    s"$total remaining" + (if (missing.isEmpty) "" else s" (${list(missing)})") +
+      (if (excess.isEmpty) "" else s"; excess ${list(excess)}")
+  }
+}
+
+object Remaining {
+  /** @param tables (table, received, expected) per table */
+  def apply(tables: Seq[(String, Int, Int)]): Remaining = Remaining(
+    tables.collect { case (t, received, expected) if received < expected => t -> (expected - received) },
+    tables.collect { case (t, received, expected) if received > expected => t -> (received - expected) })
+}
+
+/**
  * Completion rules shared by the buffered summary ([[TransactionSummary]]) and the assembled
  * transaction ([[TransactionState]]), so both decide and report progress identically. Counts are
  * per tracked table (name without schema); a table missing from a count map counts as zero.
@@ -41,8 +63,17 @@ object TransactionCompletion {
       log.error(s"Transaction $xid:$csn has more events than its marker declares. ${progress(expected, received, tracked)}")
       return false
     }
-    tracked.forall(t => count(received, t) == count(expected, t))
+    matches(hasMarker, expected, received, tracked)
   }
+
+  /** Whether the marker has arrived and every tracked table has exactly the declared count. Logs nothing. */
+  def matches(hasMarker: Boolean, expected: ju.Map[String, Integer], received: ju.Map[String, Integer],
+      tracked: Seq[String]): Boolean =
+    hasMarker && tracked.forall(t => count(received, t) == count(expected, t))
+
+  /** How far each tracked table is from its declared count, in tracked order. Logs nothing. */
+  def remaining(expected: ju.Map[String, Integer], received: ju.Map[String, Integer], tracked: Seq[String]): Remaining =
+    Remaining(tracked.map(t => (t, count(received, t), count(expected, t))))
 
   def isOverfilled(expected: ju.Map[String, Integer], received: ju.Map[String, Integer], tracked: Seq[String]): Boolean =
     tracked.exists(t => count(received, t) > count(expected, t))

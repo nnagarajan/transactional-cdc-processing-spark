@@ -7,7 +7,6 @@
  */
 package com.technext.demos.txbuffering
 
-import org.apache.logging.log4j.scala.Logging
 import org.apache.spark.sql.{Column, Dataset, Row, SparkSession}
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions.{col, collect_list, expr, flatten, row_number}
@@ -32,7 +31,7 @@ import com.technext.demos.txbuffering.model.spec.{Cardinality, EntityModel, JobM
  *
  * The current table must exist with the model's schema; the merger never creates it.
  */
-final class CurrentStateMerger(model: JobModel) extends Serializable with Logging {
+final class CurrentStateMerger(model: JobModel) extends Serializable {
 
   import CurrentStateMerger._
 
@@ -66,8 +65,6 @@ final class CurrentStateMerger(model: JobModel) extends Serializable with Loggin
       .whenNotMatched()
       .insertAll()
       .execute()
-
-    logger.info(s"Merged a batch into ${model.currentTable}")
   }
 
   /**

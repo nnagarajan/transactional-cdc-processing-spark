@@ -12,7 +12,7 @@ import com.technext.demos.txbuffering.model.spec.{ModelResolver, Schemas, TestMo
 class AppConfigTest {
 
   private val props = Seq("config.file", "job.output.stream.table", "job.kafka.bootstrap-servers",
-    "job.kafka.control-topic")
+    "job.kafka.control-topic", "spark.log-level")
 
   @AfterEach
   def clearProperties(): Unit = props.foreach(System.clearProperty)
@@ -64,6 +64,21 @@ class AppConfigTest {
     val model = ModelResolver.load(AppConfig.loadJob())
     assertThat(model.name).isEqualTo("customers")
     assertThat(model.streamCheckpoint).isEqualTo("/tmp/spark-checkpoints/customers/stream")
+  }
+
+  @Test
+  def logLevelComesFromTheJobConfigUnlessAPropertyIsSet(): Unit = {
+    def level: String = AppConfig.loadJob().getString("spark.log-level")
+    assertThat(level).isEqualTo("INFO") // the orders job
+
+    val f = Files.createTempFile("customers", ".conf")
+    Files.writeString(f, TestModels.SingleTable)
+    System.setProperty("config.file", f.toString)
+    assertThat(level).isEqualTo("WARN") // the shared default
+    Files.writeString(f, TestModels.SingleTable + "\nspark.log-level = ERROR\n")
+    assertThat(level).isEqualTo("ERROR")
+    System.setProperty("spark.log-level", "DEBUG")
+    assertThat(level).isEqualTo("DEBUG")
   }
 
   @Test

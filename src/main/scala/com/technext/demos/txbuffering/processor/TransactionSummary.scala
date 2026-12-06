@@ -77,6 +77,12 @@ class TransactionSummary extends Serializable {
   def isComplete(tracked: Seq[String]): Boolean =
     TransactionCompletion.isComplete(xid, csn, hasMarker, expected, received, tracked)
 
+  /** Whether the transaction is complete, like [[isComplete]], but without logging an overfilled one. */
+  def countsMatch(tracked: Seq[String]): Boolean =
+    TransactionCompletion.matches(hasMarker, expected, received, tracked)
+
+  def remaining(tracked: Seq[String]): Remaining = TransactionCompletion.remaining(expected, received, tracked)
+
   def progress(tracked: Seq[String]): String = TransactionCompletion.progress(expected, received, tracked)
 }
 

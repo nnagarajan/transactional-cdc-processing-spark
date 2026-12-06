@@ -71,16 +71,17 @@ State: `MapState` `transactions` (`xid:csn` → `TransactionSummary`), `events` 
 | `CdcModelTool` | `ddl` and `check` commands for job configs (`scripts/cdc-model.sh`); no Spark session, no Oracle |
 | `StreamShaper` | Emitted transactions → stream records (explode, typed per-entity structs with before images, compound-key extraction, group by key); counts cast failures, warns once about undeclared columns |
 | `StreamTransform` | Trait for hand-written stage 1 logic, named by `job.output.transform`; output must match the stream schema |
-| `CdcOutputSink` | Writes each micro-batch: shaped (and transformed) records to the stream table, then drop records (with `jobName`) to `dropped_events`; both idempotent via Delta `txnAppId` (query id from the checkpoint) and `txnVersion = batchId`. `requireTableSchema` is the startup check |
+| `CdcOutputSink` | Writes each micro-batch: shaped (and transformed) records to the stream table, then drop records (with `jobName`) to `dropped_events`; both idempotent via Delta `txnAppId` (query id from the checkpoint) and `txnVersion = batchId`. Logs a batch summary after the writes, at INFO. `requireTableSchema` is the startup check |
 | `SequencerOutput` / `EmittedTransaction` / `DroppedEvent` | Envelope output of the stateful operator (a `TRANSACTION`, a `DroppedEvent`, or one `HeadStatus` per step for the driver, never written); `DroppedEvent` mirrors the `dropped_events` table |
 | `TransactionOrderingProcessor` | `StatefulProcessor` adapter; `orderTransactions()` wires `transformWithState` (classic Spark only) |
 | `AbendMonitor` / `QuerySupervisor` | Driver only: decide that a blocked head made no progress for `job.ordering.abend-after`, using only committed batches and Kafka backlog from query progress. Then stop the query and Spark, and throw `BlockedTransactionException` from `main`. Never fail a batch for this: a restart would rerun it with the same input forever |
 | `SkipArguments` / `StageOneStartup` / `ControlTopic` | The `-D`-only skip arguments; startup order (settings, tables, control topic, publish the request, start the query); checking and publishing to the control topic |
 | `SkipRequest` | A control topic request and its parser, which never throws; holds `minBlockedMs`, so a rerun decides the same |
-| `TransactionSequencer` | Pure sequencing logic: accept/drop rules, emission walk, blocked tracking |
+| `TransactionSequencer` | Pure sequencing logic: accept/drop rules, emission walk, blocked tracking. Logs arrival, buffer progress, completion and the waiting head at INFO, without extra state operations or row values |
 | `CdcRows` | Converts union rows into `DataChangeEvent` / `TransactionMetadata` / sequencer inputs |
 | `CdcJsonParsing` | Parses the GoldenGate JSON topics; a metadata message may hold one marker object or an array of markers (kept with Kafka offset and index). Every row carries its Kafka topic/partition/offset; unusable messages become `RAW_DROP` rows |
-| `ScdType1MergeApp` | Scala object; streams the stream table into `CurrentStateMerger` |
+| `ScdType1MergeApp` | Scala object; streams the stream table into `CurrentStateMerger`, wrapped by `MergeProgressLogger` |
+| `MergeProgressLogger` | Stage 2: logs each transaction of a batch before and after the merge, at most 10,000 per batch; at WARN it only runs the merge |
 | `CurrentStateMerger` | Version-aware Delta MERGE generated from the model (root flattened, 1:1 struct, 1:N array by element key); CSN-guarded transaction context; child-only rows become placeholders |
 | `TransactionSummary` | Per buffered transaction state: marker, expected/received count per tracked table, event count; decides completeness without reading events |
 | `TransactionState` | A transaction's events grouped by tracked table, assembled once at emission; shares completion rules (`TransactionCompletion`) with the summary |
@@ -132,7 +133,7 @@ spark-submit \
   target/transactional-cdc-processing-spark-1.0.0-SNAPSHOT.jar
 ```
 
-`ScdType1MergeApp` runs the same way with its own `--class` and the same job config. The jar doesn't bundle Typesafe Config or `log4j-api-scala`, so both must be in `--packages`, or the app fails with `NoClassDefFoundError`. The apps take no positional arguments: everything comes from the job config over `cdc-defaults.conf`, overridable with `-D` options (for example `-Djob.kafka.bootstrap-servers=host:9092 -Djob.output.stream.checkpoint=/path`). Checkpoints default to `/tmp/spark-checkpoints/<job>/stream` and `.../current`. Tables must exist first: `scripts/cdc-model.sh ddl` writes their scripts, `SeedJob` runs them.
+`ScdType1MergeApp` runs the same way with its own `--class` and the same job config. The jar doesn't bundle Typesafe Config or `log4j-api-scala`, so both must be in `--packages`, or the app fails with `NoClassDefFoundError`. The apps take no positional arguments: everything comes from the job config over `cdc-defaults.conf`, overridable with `-D` options (for example `-Djob.kafka.bootstrap-servers=host:9092 -Djob.output.stream.checkpoint=/path`). The job config's `spark.log-level` sets the driver's level for the app and Spark (default `WARN`; `jobs/orders.conf` sets `INFO`, which shows transaction progress). Checkpoints default to `/tmp/spark-checkpoints/<job>/stream` and `.../current`. Tables must exist first: `scripts/cdc-model.sh ddl` writes their scripts, `SeedJob` runs them.
 
 ## Known Limitations
 

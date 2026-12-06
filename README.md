@@ -201,6 +201,12 @@ must already exist with exactly one partition and **limited write access**. It a
 [docs/BLOCKED-TRANSACTIONS.md](docs/BLOCKED-TRANSACTIONS.md), and the
 [control topic setup](gg-configs/README.md#control-topic).
 
+### Progress Logs
+
+With `spark.log-level = "INFO"` in the job config, as in `jobs/orders.conf`, both stages log each
+transaction's progress, and stage 1 logs what it still needs. See
+[Following a Transaction in the Logs](docs/IMPLEMENTATION.md#following-a-transaction-in-the-logs).
+
 ## State Management
 
 The application uses RocksDB for state storage, configured via:

@@ -10,6 +10,7 @@ package com.technext.demos.txbuffering.processor
 import java.math.BigDecimal
 
 import scala.collection.mutable
+import scala.jdk.CollectionConverters._
 
 import org.apache.logging.log4j.scala.Logging
 
@@ -123,8 +124,9 @@ class TransactionSequencer(store: SequencerStore, trackedTables: Seq[String], bl
     if (cursor.lastEmittedCsn != null && cursor.lastEmittedCsn != csnBefore) purgeBelow(cursor.lastEmittedCsn, dropped)
     val alert = trackBlocked(cursor, emitted.nonEmpty || skipped)
     store.putCursor(cursor)
-    SequencerResult(emitted, alert, if (summarizeReplays) summarize(dropped.toSeq) else dropped.toSeq,
-      headStatus(cursor))
+    val head = headStatus(cursor)
+    logWaiting(head)
+    SequencerResult(emitted, alert, if (summarizeReplays) summarize(dropped.toSeq) else dropped.toSeq, head)
   }
 
   /** Re-evaluates emission and blocking with no new input (timer expiry). */
@@ -228,6 +230,13 @@ class TransactionSequencer(store: SequencerStore, trackedTables: Seq[String], bl
     store.putSummary(key, summary)
     store.queuePut(cursor.nextSeqToAssign, key)
     cursor.nextSeqToAssign += 1
+
+    if (existing.isEmpty)
+      logger.info(s"Transaction $key arrived (marker). Expecting " +
+        TransactionCompletion.counts(summary.expected, trackedTables).map { case (t, n) => s"$t: $n" }.mkString(", "))
+    else
+      logger.info(s"Marker arrived for $key: ${summary.eventCount} event(s) buffered, ${summary.remaining(trackedTables)}")
+    logIfComplete(key, summary)
   }
 
   private def acceptData(cursor: Cursor, d: DataInput, dropped: mutable.Buffer[DroppedEvent]): Unit = {
@@ -252,14 +261,37 @@ class TransactionSequencer(store: SequencerStore, trackedTables: Seq[String], bl
       logger.debug(s"Ignoring duplicate event pos=${e.pos} for $key")
       dropped += DroppedEvent.ofEvent(e, Reason.DuplicateEvent, cursor.lastEmittedCsn, d.source)
     } else {
-      val summary = store.getSummary(key).getOrElse(TransactionSummary(e.xid, e.csn))
+      val existing = store.getSummary(key)
+      val summary = existing.getOrElse(TransactionSummary(e.xid, e.csn))
       val index = summary.recordEvent(table)
       e.readFrom(d.source)
       store.putEvent(key, index, e)
       if (e.pos != null) store.putPosition(key, table, e.pos, index)
       store.putSummary(key, summary)
+
+      if (existing.isEmpty) logger.info(s"Transaction $key arrived (event); its marker hasn't arrived yet")
+      logger.info(s"Buffered $table pos=${e.pos} for $key: ${summary.eventCount} event(s) buffered, " +
+        (if (summary.hasMarker) summary.remaining(trackedTables).toString
+        else "remaining unknown until its marker arrives"))
+      logIfComplete(key, summary)
     }
   }
+
+  /**
+   * Logs that a transaction is complete. Called after each accepted input, so it's logged once:
+   * every further event would take a table above its declared count, for good.
+   */
+  private def logIfComplete(key: String, summary: TransactionSummary): Unit =
+    if (logger.delegate.isInfoEnabled && summary.countsMatch(trackedTables))
+      logger.info(s"Transaction $key is complete: ${summary.eventCount} event(s). " +
+        s"Progress: ${summary.progress(trackedTables)}")
+
+  /** Logs what the incomplete head of the queue still needs, from the status the step already built. */
+  private def logWaiting(head: HeadStatus): Unit =
+    if (head.hasHead)
+      logger.info(s"Waiting on ${TransactionSequencer.txKey(head.xid, head.csn)}: " +
+        s"${Remaining(head.tables.asScala.toSeq.map(t => (t.table, t.received, t.expected)))}; " +
+        s"${head.queuedBehind} transaction(s) queued behind it")
 
   private def emitReady(cursor: Cursor): Seq[TransactionState] = {
     val out = mutable.ArrayBuffer[TransactionState]()

@@ -148,6 +148,8 @@ Write `jobs/<job>.conf` in the style of `jobs/orders.conf`:
 Skeleton:
 
 ```hocon
+spark.log-level = "INFO"    # shows each transaction's progress; the default is WARN
+
 job {
   name = <job>
 

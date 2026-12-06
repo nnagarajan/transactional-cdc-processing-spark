@@ -23,6 +23,8 @@ topics, keys, columns and output tables, then writes the config, checks it and w
 `jobs/customers.conf`:
 
 ```hocon
+spark.log-level = "INFO"         # shows each transaction's progress; the default is WARN
+
 job {
   name = customers
 
@@ -221,6 +223,7 @@ wrote, derived columns included.
 
 | Setting | Required | Meaning |
 |---|---|---|
+| `spark.log-level` | no | Log level of both stages, for this application and Spark (default `WARN`). `INFO` shows each transaction's progress. Override it with `-Dspark.log-level`. It doesn't set the level of a cluster's executors, which use their own Log4j configuration |
 | `job.name` | yes | Job name; default checkpoints, DDL file names, `dropped_events.jobName` |
 | `job.model.entities[].name` | yes | Output name of the entity (stream array, current column) |
 | `...role = root` | one entity | Marks the root |

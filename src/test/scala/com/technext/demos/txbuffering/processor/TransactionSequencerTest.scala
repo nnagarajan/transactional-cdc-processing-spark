@@ -1,9 +1,11 @@
 package com.technext.demos.txbuffering.processor
 
+import org.apache.logging.log4j.Level
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
 
+import com.technext.demos.txbuffering.LogCapture
 import com.technext.demos.txbuffering.model.generic.{DroppedEvent, KafkaSource}
 import com.technext.demos.txbuffering.model.generic.DroppedEvent.{ItemKind, Reason}
 import com.technext.demos.txbuffering.model.generic.DataCollectionCount
@@ -929,5 +931,184 @@ class TransactionSequencerTest {
   def statusAfterASkipIsTheNextHead(): Unit = {
     blockFor(40)(mk("x1", "500", 1), mk("x2", "600", 1))
     assertThat(status(runJob(skip("x1", "500")))).isEqualTo("x2:600 0/0 0/0 0/1 +0")
+  }
+
+  // ---- progress messages ----
+
+  private def capture(body: => Unit): LogCapture = LogCapture.at(Level.INFO) { log => body; log }
+
+  private def full(xid: String, csn: String, orders: Int, lineItems: Int): MarkerInput = {
+    nextOffset += 1
+    MarkerInput(marker(xid, csn, orders = orders, lineItems = lineItems), 0, nextOffset)
+  }
+
+  private def arrivals(log: LogCapture): Array[String] = log.infos(" arrived (").toArray
+  private def completions(log: LogCapture): Array[String] = log.infos(" is complete").toArray
+
+  @Test
+  def arrivalAndCompletionAreLoggedOnceWhenEventsComeFirst(): Unit = {
+    val log = capture {
+      run(li("A", "500", "p1"))
+      run(li("A", "500", "p2"))
+      run(mk("A", "500", 2))
+    }
+    assertThat(arrivals(log)).containsExactly("Transaction A:500 arrived (event); its marker hasn't arrived yet")
+    assertThat(completions(log)).containsExactly(
+      "Transaction A:500 is complete: 2 event(s). Progress: ORDERS: 0/0, ORDER_DETAILS: 0/0, ORDER_LINE_ITEMS: 2/2")
+    assertThat(log.infos("Marker arrived").toArray)
+      .containsExactly("Marker arrived for A:500: 2 event(s) buffered, 0 remaining")
+    assertThat(log.infos("Waiting on").isEmpty).isTrue
+  }
+
+  @Test
+  def arrivalAndProgressAreLoggedWhenTheMarkerComesFirst(): Unit = {
+    val log = capture {
+      run(full("A", "500", orders = 1, lineItems = 3))
+      run(DataInput(order("A", "500", "101")))
+      run(li("A", "500", "102"))
+      run(li("A", "500", "103"), li("A", "500", "104"))
+    }
+    assertThat(arrivals(log)).containsExactly(
+      "Transaction A:500 arrived (marker). Expecting ORDERS: 1, ORDER_DETAILS: 0, ORDER_LINE_ITEMS: 3")
+    assertThat(log.infos("Buffered ").toArray).containsExactly(
+      "Buffered ORDERS pos=101 for A:500: 1 event(s) buffered, 3 remaining (ORDER_LINE_ITEMS: 3)",
+      "Buffered ORDER_LINE_ITEMS pos=102 for A:500: 2 event(s) buffered, 2 remaining (ORDER_LINE_ITEMS: 2)",
+      "Buffered ORDER_LINE_ITEMS pos=103 for A:500: 3 event(s) buffered, 1 remaining (ORDER_LINE_ITEMS: 1)",
+      "Buffered ORDER_LINE_ITEMS pos=104 for A:500: 4 event(s) buffered, 0 remaining")
+    assertThat(completions(log)).containsExactly(
+      "Transaction A:500 is complete: 4 event(s). Progress: ORDERS: 1/1, ORDER_DETAILS: 0/0, ORDER_LINE_ITEMS: 3/3")
+    assertThat(log.infos("Waiting on A:500").size).isEqualTo(3)
+  }
+
+  @Test
+  def remainingIsUnknownUntilTheMarkerArrivesAfterSomeEvents(): Unit = {
+    val log = capture {
+      run(DataInput(order("A", "500", "101")), li("A", "500", "102"))
+      run(full("A", "500", orders = 1, lineItems = 4))
+    }
+    assertThat(log.infos("Buffered ").toArray).containsExactly(
+      "Buffered ORDERS pos=101 for A:500: 1 event(s) buffered, remaining unknown until its marker arrives",
+      "Buffered ORDER_LINE_ITEMS pos=102 for A:500: 2 event(s) buffered, remaining unknown until its marker arrives")
+    assertThat(log.infos("Marker arrived").toArray)
+      .containsExactly("Marker arrived for A:500: 2 event(s) buffered, 3 remaining (ORDER_LINE_ITEMS: 3)")
+    assertThat(completions(log)).isEmpty()
+  }
+
+  @Test
+  def completionIsLoggedBehindAnIncompleteHead(): Unit = {
+    val log = capture {
+      run(mk("A", "500", 1), mk("B", "600", 1))
+      assertThat(run(li("B", "600", "p1")).emitted.isEmpty).isTrue
+    }
+    assertThat(completions(log).length).isEqualTo(1)
+    assertThat(completions(log).head).contains("B:600")
+    assertThat(log.infos("Waiting on").last)
+      .isEqualTo("Waiting on A:500: 1 remaining (ORDER_LINE_ITEMS: 1); 1 transaction(s) queued behind it")
+  }
+
+  @Test
+  def droppedInputIsNotLoggedAsProgress(): Unit = {
+    run(mk("a", "500", 1), li("a", "500", "p1")) // emitted
+    run(li("b", "600", "p1"), mk("b", "600", 2)) // buffered
+    store.putSkipped("s:700", 0L)
+    val log = capture {
+      run(li("a", "500", "p1"), mk("a", "500", 1)) // replays
+      run(li("b", "600", "p1"), mk("b", "600", 2)) // duplicates
+      run(DataInput(event("c", "800", "CUSTOMERS", "p1"))) // unknown table
+      run(li("s", "700", "p1"), mk("s", "700", 1)) // skipped by an operator
+    }
+    assertThat(arrivals(log)).isEmpty()
+    assertThat(completions(log)).isEmpty()
+    assertThat(log.infos("Buffered ").isEmpty).isTrue
+    assertThat(log.infos("Marker arrived").isEmpty).isTrue
+  }
+
+  @Test
+  def excessEventsAreReportedWithoutCompletionOrExtraErrors(): Unit = {
+    val log = capture {
+      run(mk("h", "400", 1), full("A", "500", orders = 1, lineItems = 1)) // h stays the head
+      run(li("A", "500", "p1"), li("A", "500", "p2"), li("A", "500", "p3"))
+    }
+    assertThat(completions(log)).isEmpty()
+    assertThat(log.infos("Buffered ").last).isEqualTo(
+      "Buffered ORDER_LINE_ITEMS pos=p3 for A:500: 3 event(s) buffered, 1 remaining (ORDERS: 1); excess ORDER_LINE_ITEMS: 2")
+    // Emission checks only the head, so nothing has logged A's error yet
+    assertThat(log.events.count(_._1 == Level.ERROR)).isEqualTo(0)
+
+    // Once A is the head, emission logs it once per step, as before
+    val asHead = capture(run(li("h", "400", "p9")))
+    assertThat(asHead.events.count(_._1 == Level.ERROR)).isEqualTo(1)
+    assertThat(asHead.infos("Waiting on A:500", "1 remaining (ORDERS: 1); excess ORDER_LINE_ITEMS: 2").size).isEqualTo(1)
+  }
+
+  @Test
+  def anotherJobsTransactionIsLoggedWithZeroCounts(): Unit = {
+    val m = marker("C", "500")
+    m.dataCollections = java.util.List.of(new DataCollectionCount("CUSTOMERS", 3))
+    val log = capture { assertThat(keys(run(MarkerInput(m, 0, 1L))).toArray).containsExactly("C:500") }
+    assertThat(arrivals(log)).containsExactly(
+      "Transaction C:500 arrived (marker). Expecting ORDERS: 0, ORDER_DETAILS: 0, ORDER_LINE_ITEMS: 0")
+    assertThat(completions(log)).containsExactly(
+      "Transaction C:500 is complete: 0 event(s). Progress: ORDERS: 0/0, ORDER_DETAILS: 0/0, ORDER_LINE_ITEMS: 0/0")
+  }
+
+  @Test
+  def timerLogsTheWaitingHeadOnlyWhileSomethingIsQueued(): Unit = {
+    assertThat(capture(seq.onTimer()).events.isEmpty).isTrue
+    run(mk("A", "500", 1), mk("B", "600", 1), mk("C", "700", 1), mk("D", "800", 1), mk("E", "900", 1))
+    assertThat(capture(seq.onTimer()).messages.toArray)
+      .containsExactly("Waiting on A:500: 1 remaining (ORDER_LINE_ITEMS: 1); 4 transaction(s) queued behind it")
+  }
+
+  /** Runs a fixed workload at `level`: results, final state, operation counts, and what was logged. */
+  private def workload(level: Level): (Seq[String], Seq[Any], Seq[Long], LogCapture) = {
+    val st = new InMemorySequencerStore
+    val sq = new TransactionSequencer(st, OrdersTables, ThresholdMs, () => 0L)
+    val secret = Map("CUSTOMER_NAME" -> "SECRET-NAME")
+    def item(xid: String, csn: String, pos: String) =
+      DataInput(event(xid, csn, "ORDER_LINE_ITEMS", pos, "U", after = secret, before = secret))
+    def mark(xid: String, csn: String, n: Int, offset: Long) = MarkerInput(marker(xid, csn, lineItems = n), 0, offset)
+
+    LogCapture.at(level) { log =>
+      val results = Seq(
+        sq.process(Iterator(item("a", "100", "p1"), item("b", "200", "p2"), mark("a", "100", 2, 1), mark("b", "200", 1, 2))),
+        sq.process(Iterator(item("a", "100", "p1"), mark("b", "200", 1, 3))), // duplicates
+        sq.onTimer(), // a blocks
+        sq.process(Iterator(item("a", "100", "p3"), mark("c", "300", 2, 4), item("c", "300", "p4"))),
+        sq.process(Iterator(item("a", "100", "p1"))), // replay
+        sq.process(Iterator(mark("d", "400", 1, 5))), // a marker before its events
+        sq.onTimer())
+      val ops = Seq("getSummary", "putSummary", "removeSummary", "getEvent", "putEvent", "removeEvent",
+        "positionExists", "putPosition", "removePosition", "queueGet", "queuePut", "queueRemove", "isSkipped",
+        "putSkipped", "getCursor", "putCursor").map(st.count)
+      val c = st.getCursor
+      val described = results.map(r => s"${r.emitted.map(t => (t.xid, t.csn, t.progress, t.events.map(_.pos)))} ${r.alert} " +
+        s"${r.dropped.map(d => (d.reason, d.itemKind, d.xid, d.csn, d.pos))} ${status(r)}")
+      val state = Seq(
+        st.summaries.toSeq.sortBy(_._1).map { case (k, v) => (k, v.eventCount, v.received, v.expected, v.hasMarker) },
+        st.events.toSeq.sortBy(_._1).map { case (k, v) => (k, v.pos, v.tableName, v.before, v.after) },
+        st.positions.toSeq.sorted, st.queue.toSeq.sorted, st.skipped.toSeq.sorted,
+        (c.nextSeqToAssign, c.nextSeqToEmit, c.lastEmittedCsn, c.emittedAtLastCsn, c.blockedSinceMs, c.timerMs))
+      (described, state, ops, log)
+    }
+  }
+
+  @Test
+  def loggingChangesNeitherResultsNorStateNorStateOperations(): Unit = {
+    val (quietResults, quietState, quietOps, quietLog) = workload(Level.WARN)
+    val (results, state, ops, log) = workload(Level.INFO)
+    assertThat(results).isEqualTo(quietResults)
+    assertThat(state).isEqualTo(quietState)
+    assertThat(ops).isEqualTo(quietOps)
+    assertThat(quietLog.events.isEmpty).isTrue
+    Seq("arrived (event)", "arrived (marker)", "Buffered", "Marker arrived", "is complete", "Waiting on")
+      .foreach(part => assertThat(log.infos(part).nonEmpty).as(part).isTrue)
+  }
+
+  @Test
+  def progressMessagesHoldNoRowData(): Unit = {
+    val log = workload(Level.ALL)._4
+    assertThat(log.infos("Buffered ORDER_LINE_ITEMS pos=p1 for a:100").size).isEqualTo(1)
+    assertThat(log.messages.exists(m => m.contains("SECRET") || m.contains("CUSTOMER_NAME"))).isFalse
   }
 }

@@ -39,6 +39,7 @@ object ScdType1MergeApp extends App with Logging {
   CdcOutputSink.requireTableSchema(spark, model.currentTable, Schemas.currentSchema(model), model.name)
 
   val merger = new CurrentStateMerger(model)
+  val progress = new MergeProgressLogger(model.currentTable)
 
   // Read from the stream table as a stream
   val sourceStream = spark.readStream
@@ -48,8 +49,7 @@ object ScdType1MergeApp extends App with Logging {
   // Process micro-batches with foreachBatch
   val query = sourceStream.writeStream
     .foreachBatch { (batchDF: Dataset[Row], batchId: Long) =>
-      logger.info(s"Processing batch: $batchId with ${batchDF.count()} records")
-      merger.merge(spark, batchDF)
+      progress.run(batchDF, batchId)(merger.merge(spark, batchDF))
     }
     .outputMode(OutputMode.Update())
     .option("checkpointLocation", model.currentCheckpoint)

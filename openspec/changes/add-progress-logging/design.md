@@ -4,18 +4,9 @@
 
 See proposal.md for the motivation. These facts shape the approach:
 
-- **Both apps hide their own INFO lines.** They call `spark.sparkContext.setLogLevel(spark.log-level)`, which sets the root logger to `WARN`. No logger is configured for this project's package, so its classes inherit that level.
-- **When the package level is set matters.** I checked this by running a small class with `spark-submit` on Spark 4.1.1, using Spark's default Log4j profile:
-
-  | Step | Package level | Root level |
-  |---|---|---|
-  | Before the session, after setting the package to `INFO` | `INFO` | `INFO` |
-  | Session created, then `setLogLevel("WARN")` | `WARN` (the package setting was lost) | `WARN` |
-  | Package set to `INFO`, then `DEBUG` | `INFO`, then `DEBUG`, and those lines are printed | `WARN` |
-  | `setLogLevel("WARN")` again | `DEBUG` (kept) | `WARN` |
-
-  Startup lines logged before `setLogLevel` are already printed.
-- **The sequencer runs in an executor task.** With a `local[...]` master, that is the driver's JVM. On a cluster it's a separate JVM, which doesn't get the driver's `-D` options or a level set on the driver.
+- **Both apps hide their own INFO lines.** They call `spark.sparkContext.setLogLevel(spark.log-level)`, which sets the root logger. The shared default in `reference.conf` is `WARN`, and no job config changes it. This project's classes inherit the root level. A probe run with `spark-submit` on Spark 4.1.1 confirmed that they log at `WARN` after that call. Startup lines logged before the call are already printed.
+- **The level already comes from the job config.** Both apps read it from `AppConfig.loadJob()`: system properties first, then the job file, then the shared defaults.
+- **The sequencer runs in an executor task.** With a `local[...]` master, that is the driver's JVM. On a cluster it's a separate JVM, which doesn't get the level set on the driver, and uses its own Log4j configuration. Spark's default is `INFO`.
 - **`TransactionCompletion.isComplete` logs an ERROR for a transaction with too many events.** Today it's called only for the queue head. Calling it for each event would repeat that error.
 - **In a step, `TransactionSequencer.process` handles events before markers.** Within one batch, the marker is therefore often what completes a transaction.
 - **`foreachBatch` caches stage 1's batch.** Reading it outside the cache would run the stateful operator again.
@@ -24,34 +15,31 @@ See proposal.md for the motivation. These facts shape the approach:
 ## Goals / Non-Goals
 
 **Goals:**
-- Show progress by default on the documented `local[2]` setup, without Spark's INFO output.
+- Show the orders job's progress on the documented `local[2]` setup, using only its job config.
 - Build messages only from values the step already has, so the per-event path stays constant-time.
 
 **Non-Goals:**
 - Metrics, dashboards or structured (JSON) logs.
 - Collecting executor logs on the driver.
+- Separate levels for the application and Spark, or setting the executors' level.
 - A `log4j2.properties` file, or changing `SeedJob`'s log level.
 - Tracking a transaction across stage 2 batches.
 
 ## Decisions
 
-### D1: Set the package's level in code, after the session exists
+### D1: Set the level in the job config, with the existing setting
 
-A new helper, `AppLogging`, has two functions:
-- `parse(config)` reads `job.log-level`. It uses `Level.getLevel` on the trimmed, upper-cased value and fails if that returns null. `Level.toLevel` isn't suitable, because it silently turns an unknown name into `DEBUG`. The helper also rejects any level other than the eight in the spec, because Log4j allows custom levels.
-- `apply(level)` calls `Configurator.setLevel("com.technext.demos.txbuffering", level)`.
+`jobs/orders.conf` sets `spark.log-level = "INFO"`. Neither app needs a change to apply it. Stage 1 creates its session and sets the level before `StageOneStartup` can publish a skip request. Spark's `setLogLevel` rejects an invalid level with an error that gives the value, so a bad level fails in time without another check.
 
-Both apps parse the level before they create a session, then apply it right after `setLogLevel`. Stage 1 parses it in `StageOneSettings`, so a bad value fails before a skip request is published. The default is in `cdc-defaults.conf`.
+The shared default stays `WARN`, so each job's config decides. The example in `docs/ADDING-A-JOB.md` and the `create-cdc-job` template set `INFO`, so new jobs show their progress too.
 
-Alternatives considered:
-- **Set `spark.log-level = INFO`.** Spark's own output would bury the progress lines, and they'd be hard to follow.
-- **Ship a `log4j2.properties` file.** Every launch command would need it, on the driver and the executors, and it could replace the cluster's own logging setup. It also couldn't be set with `-Djob.log-level`.
+The user chose this during implementation, instead of a separate `job.log-level` for this project's package. Alternatives considered:
+- **Set the package's level with Log4j's `Configurator`.** This would keep Spark at `WARN`. But Log4j Core has `runtime` scope in this build, so main code can't compile against it without a `pom.xml` change or reflection.
+- **Change the shared default to `INFO`.** Every app that uses `reference.conf`, including `SeedJob`, would change, and the job config wouldn't be what decides.
 
-### D2: Pass the level to the stateful operator
+### D2: Leave the operator and the executors' level alone
 
-`orderTransactions` and `TransactionOrderingProcessor` take an optional level name, `None` by default, so tests and other callers leave log levels alone. The processor applies it in `init`, which runs in the JVM where the sequencer runs. Stage 1 always passes the level. It isn't stored in state or used in any decision.
-
-Without this, `job.log-level` would have no effect on the sequencer on a cluster. For example, `-Djob.log-level=WARN` wouldn't quiet it.
+The sequencer's log lines follow the level of the JVM it runs in. With a `local[...]` master, that's the driver, so the job config applies. On a cluster, the executors' Log4j configuration applies. With Spark's default configuration, executors log these lines at `INFO` whatever the job config says. `TransactionOrderingProcessor` needs no new parameter.
 
 ### D3: Log lifecycle and buffer messages where they happen
 
@@ -64,7 +52,7 @@ Without this, `job.log-level` would have no effect on the sequencer on a cluster
 | Emitting (existing message) | INFO | `TransactionOrderingProcessor.step` |
 | Waiting on the head | INFO | End of `process`, from the `HeadStatus` it already builds |
 
-Every progress message is INFO, as the user asked, so nothing has to be turned on to see what a transaction still needs. Existing messages keep their levels.
+Every progress message is INFO, as the user asked, so nothing more than the job config's `INFO` is needed to see what a transaction still needs. Existing messages keep their levels.
 
 Arrival is logged only after all the drop checks. The messages look like this:
 
@@ -139,20 +127,20 @@ The limit protects the driver. The first batch on a new checkpoint can hold the 
 
 ### D7: Test with captured log events
 
-A test helper, `LogCapture`, attaches a Log4j Core appender to this project's package logger. When closed, it removes the appender and restores the previous level. Tests check the level and key parts of a message, not its full text.
+A test helper, `LogCapture`, attaches a Log4j Core appender to this project's package logger. When closed, it removes the appender and restores the previous level. Tests check the level and key parts of a message, not its full text. Log4j Core's `runtime` scope puts it on the test classpath, so the helper needs no new dependency.
 
 Surefire can run tests in one JVM, so tests that change the package level must always restore it.
 
 ## Risks / Trade-offs
 
-- **[More log output by default]** Stage 1 writes about three lines per transaction, one per buffered event, and one per step that leaves an incomplete transaction at the head. Stage 2 writes two per transaction. Each job also logs other jobs' transactions. → `job.log-level=WARN` turns all of it off, and the docs cover log rotation.
-- **[Large transactions and backlogs are slower]** A million-event transaction writes a million lines by default, all from the single sequencer task, and slow log output holds it up. → The docs recommend `WARN` for bulk loads, performance tests and catching up on a backlog. The number of state operations stays the same.
+- **[Spark's INFO messages appear among the progress lines]** Both use the same level. → Every progress line comes from a class in this project, so the docs show how to filter the console for them.
+- **[More log output at INFO]** Stage 1 writes about three lines per transaction, one per buffered event, and one per step that leaves an incomplete transaction at the head. Stage 2 writes two per transaction. Each job also logs other jobs' transactions. → `spark.log-level = "WARN"` in the job config turns it off on the driver, and the docs cover log rotation.
+- **[Large transactions and backlogs are slower]** A million-event transaction writes a million lines at INFO, all from the single sequencer task, and slow log output holds it up. → The docs recommend `WARN` for bulk loads, performance tests and catching up on a backlog. The number of state operations stays the same.
 - **[Lines repeat or describe work that isn't committed]** A task retry or batch rerun repeats stage 1's per-transaction lines, which are logged before the writes. → The batch summary is logged only after the writes succeed. The docs explain the difference, and that the tables are the record of what was written.
 - **[On a cluster, stage 1's per-transaction lines aren't on the driver's console]** → The driver logs the batch summaries. The docs say where to find the executor logs.
-- **[`job.log-level` overrides a level set for this package in a custom `log4j2.properties`]** → This is documented. Appenders, and levels set for more specific loggers, are unaffected.
-- **[Jobs that share a JVM share the package level]** The last one to set it wins. → Each job normally runs in its own application. This affects only logging.
-- **[Files shared with `blocked-transaction-recovery`]** → Build on the current working tree, make small edits, and run that change's tests too.
+- **[The job config can't quiet a cluster's executors]** → The docs say to change the executors' Log4j configuration.
+- **[Files shared with `blocked-transaction-recovery`]** → Build on its commit, make small edits, and run that change's tests too.
 
 ## Migration Plan
 
-Deploy the new jar and restart each stage on its existing checkpoint. The state layout, operator output and table schemas don't change. To reduce output, set `-Djob.log-level=WARN`. To roll back, deploy the previous jar on the same checkpoints; it ignores `job.log-level`.
+Deploy the new jar and the updated job config, and restart each stage on its existing checkpoint. The state layout, operator output and table schemas don't change. To show progress for other jobs, add `spark.log-level = "INFO"` to their configs. To reduce output, set it to `WARN`. To roll back, deploy the previous jar and job config on the same checkpoints.

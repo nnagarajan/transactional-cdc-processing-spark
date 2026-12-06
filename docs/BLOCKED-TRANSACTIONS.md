@@ -42,6 +42,8 @@ Received/declared: ORDERS: 1/1, ORDER_DETAILS: 1/1, ORDER_LINE_ITEMS: 2/3
   Find out why first, because it can affect other transactions too. For example, compare the tables
   and filters of `kc` and `rep3`.
 
+At log level `INFO`, stage 1 also logs each event it buffers and what each transaction still needs:
+see [Following a Transaction in the Logs](IMPLEMENTATION.md#following-a-transaction-in-the-logs).
 To see what stage 1 has buffered, use the queries in [STATE-STORE-DEBUG.md](STATE-STORE-DEBUG.md).
 
 ## 2. Recover the Missing Event (Preferred)

@@ -6,27 +6,31 @@ Lets operators follow each source transaction through both stages of a job from 
 
 ## ADDED Requirements
 
-### Requirement: Application log level
-Both stages SHALL log the application's own messages at the level set by `job.log-level`, which defaults to `INFO`. This SHALL NOT change the level of Spark or other libraries, which `spark.log-level` sets. In stage 1, the level SHALL also apply where transactions are assembled, including on a cluster's executors.
+### Requirement: The job config sets the log level
+Both stages SHALL set their log level from `spark.log-level` in the job's config, which a system property of the same name SHALL override. A job config that doesn't set it SHALL use the shared default, `WARN`. The orders job's config SHALL set `INFO`. The level SHALL apply to the application and to Spark, in the driver's JVM. On a cluster, the executors' own logging configuration SHALL control their level.
 
-#### Scenario: Default settings
-- **WHEN** either stage runs with no log settings of its own
-- **THEN** the application's INFO messages are logged, including every progress message in this spec, its DEBUG messages are not, and Spark's INFO messages are not
+#### Scenario: Orders job
+- **WHEN** either stage runs with `jobs/orders.conf` and a `local[...]` master
+- **THEN** every progress message in this spec is logged to the console, along with Spark's INFO messages
 
-#### Scenario: Debugging without Spark's debug output
-- **WHEN** a stage is started with `-Djob.log-level=DEBUG`
-- **THEN** the application's DEBUG messages are logged, and Spark's level is still `WARN`
+#### Scenario: Level changed in the job config
+- **WHEN** a job config sets `spark.log-level = "WARN"` and the stage runs with a `local[...]` master
+- **THEN** no progress messages are logged once the session's level is set, and warnings and errors still are
 
-#### Scenario: Quiet console
-- **WHEN** a stage is started with `-Djob.log-level=WARN`
-- **THEN** no progress messages are logged, and the application's warnings and errors still are
+#### Scenario: System property
+- **WHEN** a stage runs with `jobs/orders.conf` and `-Dspark.log-level=WARN`
+- **THEN** its level is `WARN`
+
+#### Scenario: Job config without a level
+- **WHEN** a job config doesn't set `spark.log-level`
+- **THEN** its level is `WARN`
 
 ### Requirement: Invalid log level fails at startup
-A stage SHALL fail at startup if `job.log-level` isn't one of `OFF`, `FATAL`, `ERROR`, `WARN`, `INFO`, `DEBUG`, `TRACE` or `ALL`, in upper or lower case. The error SHALL name the setting and its value. Stage 1 SHALL check this before it publishes a skip request.
+A stage SHALL fail before it starts its query if `spark.log-level` isn't a level Spark accepts, with an error that gives the value. Stage 1 SHALL do so before it publishes a skip request.
 
 #### Scenario: Misspelled level
-- **WHEN** stage 1 is started with `-Djob.log-level=DEBGU` and a skip argument
-- **THEN** it fails with an error naming `job.log-level` and `DEBGU`, and nothing is published to the control topic
+- **WHEN** stage 1 is started with `spark.log-level = "DEBGU"` in its job config and a skip argument
+- **THEN** it fails with an error that gives `DEBGU`, and nothing is published to the control topic
 
 ### Requirement: Transaction arrival is logged
 Stage 1 SHALL log one INFO message, with the transaction's `xid` and `csn`, when it accepts the first event or marker of a transaction that isn't buffered. The message SHALL say which of the two arrived. For a marker, it SHALL include the number of events declared per tracked table. Input that is dropped SHALL NOT be logged as an arrival.
@@ -107,7 +111,7 @@ After each step that leaves an incomplete transaction at the head of the queue, 
 Stage 1 SHALL log the arrival, completion and emission of a transaction at INFO even when its marker declares no events for the job's tracked tables.
 
 #### Scenario: Another job's transaction
-- **WHEN** the orders job receives a marker that declares only CUSTOMERS events, at the default level
+- **WHEN** the orders job receives a marker that declares only CUSTOMERS events, and its level is `INFO`
 - **THEN** the job processes the marker as before, and logs its arrival, completion and emission with zero counts
 
 ### Requirement: Stage 1 batch summary

@@ -7,6 +7,7 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.{Dataset, Encoders, Row, SparkSession}
 import org.apache.spark.sql.types.StructType
+import org.apache.logging.log4j.Level
 import org.assertj.core.api.Assertions.{assertThat, assertThatThrownBy}
 import org.junit.jupiter.api.{AfterAll, BeforeAll, BeforeEach, Test, TestInstance}
 
@@ -207,6 +208,62 @@ class CdcOutputSinkTest {
     assertThat(CdcOutputSink.queryIdFromCheckpoint(spark, dir.toUri.toString))
       .isEqualTo("0e62ffd8-1111-2222-3333-444455556666")
   }
+
+  // ---- batch summary ----
+
+  private def summaries(log: LogCapture): Array[String] = log.infos("Processed batch").toArray
+
+  @Test
+  def summaryIsLoggedAfterTheWritesWithANumericCsnRange(): Unit = LogCapture.at(Level.INFO) { log =>
+    val two = transaction("b", "1000", Fixtures.order("b", "1000", "p1", orderId = 2), Fixtures.lineItem("b", "1000", "p2", 1, 2))
+    var loggedBeforeStatus = -1
+    val s = new CdcOutputSink(model, DroppedEventsSettings(enabled = true, Dropped, summarizeReplays = false),
+      () => "query-1", (_, _) => loggedBeforeStatus = summaries(log).length)
+    val b = batch(two, order("a", "900"), drop("z", "50"), SequencerOutput.ofStatus(HeadStatus.clear))
+    s.writeBatch(b, 12L)
+    val expected = "Processed batch 12: 2 transaction(s), 3 event(s), CSN 900 to 1000; 1 drop record(s)"
+    assertThat(summaries(log)).containsExactly(expected)
+    assertThat(loggedBeforeStatus).isEqualTo(1)
+
+    s.writeBatch(b, 12L) // a rerun writes nothing, but is processed again
+    assertThat(summaries(log)).containsExactly(expected, expected)
+    assertThat(count(Stream)).isEqualTo(2L)
+  }
+
+  @Test
+  def summaryOfDropsHasNoCsnRangeAndAnIdleBatchHasNoSummary(): Unit = LogCapture.at(Level.INFO) { log =>
+    sink(enabled = false).writeBatch(batch(SequencerOutput.ofStatus(HeadStatus.clear)), 0L)
+    assertThat(summaries(log)).isEmpty()
+    // Counted even when drops aren't recorded
+    sink(enabled = false).writeBatch(batch(drop("z", "50")), 1L)
+    assertThat(summaries(log)).containsExactly("Processed batch 1: 0 transaction(s), 0 event(s); 1 drop record(s)")
+  }
+
+  @Test
+  def failedWriteLogsNoSummary(): Unit = LogCapture.at(Level.INFO) { log =>
+    val m = model.copy(streamTable = "no_such_schema.orders")
+    assertThatThrownBy(() => sink(enabled = false, m = m).writeBatch(batch(order("a", "100")), 0L))
+    // The stream write succeeds, but the drop write fails
+    spark.sql(s"CREATE TABLE $Dropped (xid INT) USING DELTA")
+    assertThatThrownBy(() => sink(enabled = true).writeBatch(batch(order("a", "100"), drop("z", "50")), 0L))
+    assertThat(summaries(log)).isEmpty()
+  }
+
+  @Test
+  def summaryStartsNoJobWhenItIsHidden(): Unit = {
+    val idle = batch(SequencerOutput.ofStatus(HeadStatus.clear))
+    def jobs(level: Level): Int =
+      LogCapture.at(level)(_ => SparkJobs.count(spark)(sink(enabled = false).writeBatch(idle, 0L)))
+    jobs(Level.WARN) // warm up
+    val hidden = jobs(Level.WARN)
+    assertThat(jobs(Level.OFF)).isEqualTo(hidden)
+    assertThat(jobs(Level.INFO)).isGreaterThan(hidden)
+  }
+
+  @Test
+  def sparkRefusesAnInvalidLogLevel(): Unit =
+    // Both apps pass spark.log-level to this call, stage 1 before it can publish a skip request
+    assertThatThrownBy(() => spark.sparkContext.setLogLevel("DEBGU")).hasMessageContaining("DEBGU")
 
   // ---- 5.3 transform ----
 

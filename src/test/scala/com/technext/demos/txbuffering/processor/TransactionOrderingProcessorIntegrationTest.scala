@@ -9,8 +9,11 @@ import org.apache.spark.sql.{Dataset, Encoder, Encoders, Row, SparkSession}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.connector.read.streaming.Offset
 import org.apache.spark.sql.streaming.{StreamingQuery, Trigger}
+import org.apache.logging.log4j.Level
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.{AfterAll, BeforeAll, BeforeEach, Test, TestInstance}
+
+import com.technext.demos.txbuffering.LogCapture
 
 
 /** Same column layout as the unioned CDC stream built by TransactionalCdcProcessingApp. */
@@ -198,6 +201,25 @@ class TransactionOrderingProcessorIntegrationTest {
       val batches = CollectedBatches.batches.asScala.toSeq.sortBy(_._1)
       assertThat(batches.last._2.asJava).containsExactly("t3:300")
     } finally query.stop()
+  }
+
+  @Test
+  def emissionsAreLoggedInOrderIncludingTransactionsWithNoEvents(): Unit = LogCapture.at(Level.INFO) { log =>
+    val input = newStream()
+    val query = start(input, newCheckpoint())
+    try {
+      // B and C are complete behind A; D has no events for this job
+      awaitProcessed(query, input.addData(markerRow("A", "500", 1), markerRow("B", "600", 1), markerRow("C", "700", 1),
+        markerRow("D", "800", 0), lineItemRow("B", "600", "p2", 2, 2), lineItemRow("C", "700", "p3", 3, 3)))
+      assertThat(log.infos("Emitting transaction").isEmpty).isTrue
+      assertThat(log.infos(" is complete").size).isEqualTo(3)
+
+      awaitProcessed(query, input.addData(lineItemRow("A", "500", "p1", 1, 1)))
+    } finally query.stop()
+    def emitting(key: String, items: Int) =
+      s"Emitting transaction $key. Progress: ORDERS: 0/0, ORDER_DETAILS: 0/0, ORDER_LINE_ITEMS: $items/$items"
+    assertThat(log.infos("Emitting transaction").toArray).containsExactly(
+      emitting("A:500", 1), emitting("B:600", 1), emitting("C:700", 1), emitting("D:800", 0))
   }
 
   @Test

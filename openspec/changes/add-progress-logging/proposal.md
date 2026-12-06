@@ -6,8 +6,8 @@ Once either stage has started, its console shows nothing while transactions flow
 
 ## What Changes
 
-- **Separate log level for the application.** A new setting, `job.log-level` (default `INFO`), controls this project's own log lines. `spark.log-level` still controls Spark and its libraries, and stays at `WARN`. An invalid level fails startup.
-- **Every progress message is INFO,** so it all shows by default, with nothing to turn on.
+- **The job config sets the log level.** `jobs/orders.conf` sets the existing `spark.log-level` to `INFO`, and both apps already apply it. `-Dspark.log-level` overrides it. It applies to Spark too, so Spark's INFO messages are also shown. A job config that doesn't set it keeps the shared default, `WARN`.
+- **Every progress message is INFO,** so it all shows with the orders job's config, with nothing else to turn on.
 - **Stage 1, per transaction:**
   - One line when a transaction first arrives, whether its first input is an event or its marker.
   - One line when it has all its events.
@@ -28,7 +28,7 @@ Output tables, state layout, checkpoints, and which transactions are emitted don
 
 ### New Capabilities
 
-- `progress-logging`: what each stage logs about a transaction's progress, at which level, and how that level is set.
+- `progress-logging`: what each stage logs about a transaction's progress, and how the job config sets the log level.
 
 ### Modified Capabilities
 
@@ -37,11 +37,11 @@ None. The blocked-transaction alert, the removal log and the logging of dropped 
 ## Impact
 
 - **Code:**
-  - Both apps, and the checks on stage 1's settings
+  - `ScdType1MergeApp`
   - `TransactionSequencer`, `TransactionCompletion` and `TransactionOrderingProcessor`
   - `CdcOutputSink` and `CurrentStateMerger`
-  - Two small new helpers: one for the log level, one for stage 2's batch log
-- **Configuration:** `job.log-level` in `cdc-defaults.conf`. Existing job configs need no change.
-- **Dependencies:** none added. Log4j Core already comes with Spark.
-- **Operations:** in stage 1, the console shows about three lines per transaction, one per buffered event, and one per step that leaves an incomplete transaction at the head. In stage 2, it shows two per transaction. Large transactions therefore produce a lot of output. Set `-Djob.log-level=WARN` to go back to a quiet console. On a cluster, stage 1's per-transaction lines go to the executor's log, while its batch summaries go to the driver's console. With a `local[...]` master, everything is on one console.
-- **Overlap:** `blocked-transaction-recovery` is in progress, and its uncommitted changes touch several of the same files. This change builds on that working tree and doesn't change its behavior.
+  - One small new helper, for stage 2's batch log
+- **Configuration:** `spark.log-level = "INFO"` in `jobs/orders.conf`, in the example job config in `docs/ADDING-A-JOB.md`, and in the `create-cdc-job` skill's template. Other existing job configs need this line to show progress.
+- **Dependencies:** none added.
+- **Operations:** in stage 1, the console shows about three lines per transaction, one per buffered event, and one per step that leaves an incomplete transaction at the head. In stage 2, it shows two per transaction. Spark's own INFO messages appear among them. Large transactions therefore produce a lot of output. To quiet the console, set `spark.log-level = "WARN"` in the job config, or use `-Dspark.log-level=WARN`. This setting controls the driver's level; on a cluster, the executors' own Log4j configuration controls theirs. There, stage 1's per-transaction lines go to the executor's log, while its batch summaries go to the driver's console. With a `local[...]` master, everything is on one console.
+- **Overlap:** `blocked-transaction-recovery` (commit `3fa6781`) changed several of the same files. This change builds on it and doesn't change its behavior.

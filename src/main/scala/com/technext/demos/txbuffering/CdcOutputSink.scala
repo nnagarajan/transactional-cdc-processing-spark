@@ -13,7 +13,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.typesafe.config.Config
 import org.apache.logging.log4j.scala.Logging
 import org.apache.spark.sql.{DataFrame, Dataset, SparkSession}
-import org.apache.spark.sql.functions.{col, current_timestamp, lit, to_date}
+import org.apache.spark.sql.functions.{col, count, current_timestamp, lit, max, min, size, sum, to_date, when}
 import org.apache.spark.sql.types.StructType
 
 import com.technext.demos.txbuffering.model.generic.DroppedEvent
@@ -43,7 +43,7 @@ object DroppedEventsSettings {
  * checkpoint, so it is stable across restarts and different for every checkpoint (batch ids
  * restart at 0 on a new checkpoint, which a fixed id would wrongly skip).
  *
- * After both writes, the batch's [[HeadStatus]] (if any) is passed to `onStatus`. That must happen
+ * After both writes, a summary of the batch is logged, and the batch's [[HeadStatus]] (if any) is passed to `onStatus`. That must happen
  * while the batch is cached, or reading it would run the stateful operator again.
  *
  * The stream table must already exist with the model's schema ([[CdcOutputSink.requireTableSchema]]
@@ -88,6 +88,8 @@ final class CdcOutputSink(model: JobModel, dropped: DroppedEventsSettings, txnAp
         }
       }
 
+      logSummary(batch, batchId)
+
       // A batch that ran both an input step and a timer step has two equal rows
       TransactionOrderingProcessor.statusOf(batch).collect().lastOption.foreach(onStatus(batchId, _))
     } finally batch.unpersist()
@@ -106,6 +108,28 @@ final class CdcOutputSink(model: JobModel, dropped: DroppedEventsSettings, txnAp
         throw new IllegalStateException(s"Batch $batchId skips a transaction, but dropped-event recording is " +
           "disabled, so its changes would be lost. Set job.output.dropped-events.enabled = true and restart. " +
           "Nothing was written.")
+    }
+
+  /**
+   * Logs what the batch held, once its writes have succeeded. It says "Processed" rather than
+   * "Wrote" because Delta ignores the writes of a batch that was already committed.
+   */
+  private def logSummary(batch: Dataset[SequencerOutput], batchId: Long): Unit =
+    if (logger.delegate.isInfoEnabled) {
+      val isTransaction = col("kind") === SequencerOutput.TransactionKind
+      val csn = when(isTransaction, col("transaction.csn").try_cast("decimal(38,0)"))
+      val row = batch.toDF().agg(
+        count(when(isTransaction, lit(1))),
+        sum(when(isTransaction, size(col("transaction.events")))),
+        min(csn), max(csn),
+        count(when(col("kind") === SequencerOutput.DroppedKind, lit(1)))).head()
+      val (transactions, drops) = (row.getLong(0), row.getLong(4))
+      if (transactions > 0 || drops > 0) {
+        val events = if (row.isNullAt(1)) 0L else row.getLong(1)
+        val range = if (row.isNullAt(2)) "" else
+          s", CSN ${row.getDecimal(2).toPlainString} to ${row.getDecimal(3).toPlainString}"
+        logger.info(s"Processed batch $batchId: $transactions transaction(s), $events event(s)$range; $drops drop record(s)")
+      }
     }
 
   /** The job's transform applied to shaped records; fails the batch, before any write, if it changes the schema. */
